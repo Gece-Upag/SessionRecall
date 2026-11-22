@@ -2,7 +2,7 @@
 
 SessionRecall 是 DeepSeek Harness（DSH）的本地工作接续 Bundle。它把「这个任务做到哪、为什么这么做、证据在哪」保存在本地 SQLite，并把宿主已经持久化的事件归档成可检索、可回读的证据。新会话在用户明确确认任务后，可以按同一任务继续工作。
 
-> 这是一个源码级预览版本，仓库地址为 <https://github.com/Gece-Upag/SessionRecall>；尚未发布 npm 包，暂未附带开源许可证。文中的路径与本机配置均为示例。
+> 这是一个源码级预览版本，仓库地址为 <https://github.com/Gece-Upag/SessionRecall>；尚未发布 npm 包，代码以 MIT 许可证发布。文中的路径与本机配置均为示例。
 
 ## 它解决什么问题
 
@@ -336,3 +336,7 @@ npm test                       # 构建并运行 Node 测试
 需求、分阶段实现方案与调研报告属于内部工作文档，不随仓库发布。
 
 实现与验收依据以仓库内测试脚本和当前源码行为为准。
+
+## 许可证
+
+[MIT](LICENSE)，Copyright (c) 2026 Gece-Upag。

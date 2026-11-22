@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "description": "Recover project task state and historical evidence across DeepSeek Harness sessions.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gece-Upag/SessionRecall.git"
+  },
   "engines": {
     "node": ">=24",
     "dsh": "0.2.2-rc.5"
