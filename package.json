@@ -1,0 +1,26 @@
+{
+  "name": "dsh-session-recall",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Recover project task state and historical evidence across DeepSeek Harness sessions.",
+  "engines": {
+    "node": ">=24",
+    "dsh": "0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./dist/dsh-adapter/index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["dist", "locale", "icon.svg", "cordis.patch.yml", "README.md"],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "npm run build && node --test --test-isolation=none"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "SessionRecall",
+    "description": "保存任务状态，在新会话中回读历史证据并继续工作。"
+  }
+}

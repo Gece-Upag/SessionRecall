@@ -1,0 +1,338 @@
+# SessionRecall
+
+SessionRecall 是 DeepSeek Harness（DSH）的本地工作接续 Bundle。它把「这个任务做到哪、为什么这么做、证据在哪」保存在本地 SQLite，并把宿主已经持久化的事件归档成可检索、可回读的证据。新会话在用户明确确认任务后，可以按同一任务继续工作。
+
+> 这是一个源码级预览版本，仓库地址为 <https://github.com/Gece-Upag/SessionRecall>；尚未发布 npm 包，暂未附带开源许可证。文中的路径与本机配置均为示例。
+
+## 它解决什么问题
+
+换会话、清空上下文、换模型之后，AI 往往知道「大概在做什么」，却答不出三件更关键的事：
+
+- 当前状态停在哪一步，下一步是什么；
+- 为什么做了这些决定，哪些方案已经被否决；
+- 当时依据的是哪条原始记录、哪份文件、哪次工具输出。
+
+聊天记录检索能找回零散句子，但不能稳定回答这三个问题。SessionRecall 的做法不是自动总结一切，而是把任务状态、资源版本和原始证据分开保存，再用一次显式交接把它们串起来。
+
+## 它做什么
+
+- 以「项目 + 任务」为单位登记工作区，任务状态独立保存。
+- 保存七段任务草稿：`objective`、`done`、`decisions`、`identifiers`、`next`、`lessons`、`gaps`，并保留版本链。
+- 交接时把源会话已经持久化的事件归档到本地，记录归档水位，供后续会话检索和回读。
+- 新会话列出候选任务；首次绑定必须由用户本人确认，模型不能自行绑定。
+- 支持关键词检索、按证据 ID 分层回读、资源清单、资源版本与软作废、项目规则提案。
+- 支持 JSONL 导出/导入，便于备份和迁移。
+- 源码仓库附带一个离线只读的 SQLite 查看器。
+
+## 当前边界
+
+- v1 只做显式保存、人工交接和显式绑定。**不会**自动摘要、自动交接或自动认领任务。
+- 语义检索、关系图、多模型调度、自动交接和专用前端不在当前范围内，属于后续阶段。
+- 检索与回读按当前绑定的项目和任务授权，只覆盖该任务可访问的已归档证据与宿主可查询尾部；不是对本机全部历史的全盘读取。
+- 宿主未捕获的数据、附件、以及没有配置外置根目录的超长工具结果，可能只能看到预览；交接会在必需原件缺失时失败并保留上次水位。
+- 尚未发布，安装需要从源码本地构建；安装细节以当前 DSH 版本的本地插件流程为准。
+
+## 仓库结构
+
+```text
+SessionRecall-engineering/
+├─ src/                      # TypeScript 源码
+│  ├─ core/                  # 草稿、证据 ID、摘要等核心模型
+│  ├─ dsh-adapter/           # 工具注册、绑定与确认、交接、启动提示
+│  └─ storage/               # SQLite 存储、schema、备份
+├─ test/                     # node:test 测试
+├─ scripts/                  # 构建脚本、隔离宿主测试、只读查看器
+├─ locale/                   # 中英文元数据
+├─ package.json
+├─ cordis.patch.yml          # Bundle 加载补丁
+├─ icon.svg
+└─ README.md
+```
+
+`dist/` 由 `npm run build` 生成，不入库。仓库只包含插件源码、测试与脚本；规划、调研与实测材料属于内部工作文档，不随仓库发布。
+
+## 环境
+
+- Node.js **>= 24**（构建脚本使用 Node 的类型擦除能力，不需要额外编译器）。
+- DeepSeek Harness **`0.2.2-rc.5`**：已在 Windows Desktop 与 Headless 上验证。
+- 命令示例使用 PowerShell；路径使用绝对路径。
+- 查看器需要 Python **3.12+** 与 Tk。
+
+## 构建与本地安装
+
+```powershell
+npm test        # 构建后运行测试
+npm run build   # 只构建，产物在 dist/
+```
+
+**新克隆的仓库可以直接 `npm run build`。** 但如果已安装 profile 的插件目录是指向某个开发仓库的 Windows 目录联接（Junction），不要在这个仓库里直接构建给 Desktop 用：改源码或重新构建会直接影响已安装实例，直接启动 Desktop 还可能让个人数据库提前升级。请在另一个完整副本中测试和构建。
+
+构建副本至少包含 `package.json`、`scripts/`、`src/`、`test/`；运行时还需要 `cordis.patch.yml`、`locale/`、`icon.svg`、`README.md`（`dist/` 由构建生成）。在 Desktop 的插件入口选择「本地新增」或「从本地目录选择」，指向**会长期保留**的构建目录，不要指向临时目录或会被清理的路径。安装或替换后重启 Desktop，然后在一个新会话调用：
+
+```javascript
+recall_status({})
+```
+
+核对返回：
+
+- `bundleVersion`：当前包版本；
+- `entry`：实际加载的 `dist/dsh-adapter/index.js` 绝对路径；
+- `entrySha256`：入口文件的 SHA-256；
+- `schemaVersion`：实际运行的 schema 版本（当前为 `2`）；
+- `sqlite`、`observeSession`、`flush`、`persistence`：宿主能力是否就绪。
+
+`entrySha256` 只覆盖入口文件本身。只改子模块且入口字节未变时摘要不会变化，因此它不能单独证明整包一致；需要整包校验时请对完整安装目录另行生成摘要。重启后再次核对，才能确认 Desktop 加载的是新构建。
+
+## 第一次使用
+
+在一个独立示例工作区登记项目与任务（示例路径为泛用样例，不代表真实位置）：
+
+```powershell
+$workspace = 'E:\work\demo-project'
+node .\dist\admin.js project-add demo-project $workspace
+node .\dist\admin.js task-add demo-project task-1
+```
+
+也可以在目标工作区内用 `(Get-Location).Path` 传入当前目录。项目根必须是绝对路径，且不能包含 SessionRecall 数据目录；同一个物理目录不能被两个项目重复登记。
+
+插件与管理命令默认使用当前用户目录下的 `.sessionrecall`（Windows 为 `%USERPROFILE%\.sessionrecall`）。需要切换时，用 `SESSIONRECALL_DATA_DIR` 为启动 DSH 和管理命令的进程设置**同一个绝对目录**。数据目录应放在登记的项目之外。
+
+## 一次完整的接续
+
+下面用任务 `task-1` 演示「保存 → 交接 → 新会话 → 检索 → 按 ID 读 → 继续」。代码块是工具调用形式，不是可直接解析的 JSON；`event:<base64url-id>`、`<recall_save 返回的 revisionId>` 等尖括号内容是占位符，必须替换为实际 ID。
+
+### 1. 会话 A：首次绑定需要用户确认
+
+在已登记的工作区新建会话 A。模型先调用：
+
+```javascript
+recall_resume({})
+```
+
+它只返回候选任务的 ID 和当前版本，不绑定、不读草稿。随后必须由用户选择：
+
+- **原生选择（推荐）**：模型调用 `recall_resume({ "confirmSelection": true })`。候选不超过 6 个时，宿主发出一个固定单选题；用户点选后完成绑定。候选更多或宿主没有用户问答服务时，返回结构化提示，改用下面的文字指令。
+- **文字指令**：用户单独发一行 `继续任务 task-1`（也接受 `resume task task-1`、`confirm task task-1`、`确认任务 task-1`），模型再调用 `recall_resume({ "taskId": "task-1" })`。
+
+确认只在「本轮仍打开的 turn 中最新一条真实用户消息恰好是完整指令」时成立。只有一个候选、模型自己填的参数、引用指令的散文、历史消息或工具输出都不算确认。用户拒绝选择时，会话保持未绑定，也不会读取任何草稿或证据。
+
+### 2. 保存当前状态
+
+```javascript
+recall_save({
+  "expectedRevisionId": null,
+  "requestId": "save-1",
+  "draft": {
+    "objective": "让新会话能接续登录模块的重构",
+    "done": "拆分认证中间件，补了 3 个单测",
+    "decisions": "旧接口保留一个版本，先兼容再删除",
+    "identifiers": "src/auth/middleware.ts；task-1；分支 feature/auth",
+    "next": "迁移 /login 路由并运行 npm test",
+    "lessons": "旧测试依赖固定时间，需要先改夹具",
+    "gaps": "刷新 token 的并发场景尚未覆盖",
+    "evidenceIds": ["event:<base64url-id>"]
+  }
+})
+```
+
+首次保存的版本字段是 `null`。之后每次保存都传上一次返回的 `revisionId` 作为 `expectedRevisionId`，形成版本链；版本冲突时先重新读取当前状态，再合并保存。`requestId` 用于幂等重试：同一请求 ID 与相同参数重试返回同一结果，参数变化会报冲突。
+
+### 3. 交接
+
+```javascript
+recall_handoff({
+  "expectedRevisionId": "<recall_save 返回的 revisionId>",
+  "requestId": "handoff-1",
+  "evidenceIds": ["event:<base64url-id>"]
+})
+```
+
+交接前必须先保存当前版本。它会把源会话已持久化的事件归档，返回 `archivedThroughSeqExclusive` 作为归档排他上界：上界之后的收据和事件仍由宿主继续记录，可在后续检查点补齐。宿主没有持久化监听器参与时，交接返回可重试错误，不会推进水位。
+
+### 4. 会话 B：确认并读取状态
+
+在同一项目新建会话 B，先 `recall_resume({})` 查看候选，由用户用原生选择或单独一行 `继续任务 task-1` 确认，然后：
+
+```javascript
+recall_resume({ "taskId": "task-1", "includeHotSlice": true })
+```
+
+返回值包含任务状态、当前版本、最近一次交接和项目规则。`includeHotSlice` 会按草稿与上次交接引用的证据 ID，在 2000 字符预算内附带短片段；没有可用证据时返回 `hotSliceStatus`（`empty`/`partial`/`ready`），并给出原因和下一步动作，不会从草稿文字猜造证据。
+
+### 5. 检索与按 ID 读
+
+```javascript
+recall_search({ "query": "314159", "sourceType": "tool-result" })
+```
+
+`recall_search` 默认把资源正文和真实工具结果排在聊天提及与草稿之前，最多返回 10 条；`limited` 表示还有未返回的匹配，`unavailableHostSessions` 表示有宿主会话未能查询。`sourceType` 可选值为 `resource`、`tool-result`、`tool-call`、`chat-message`、`draft`。
+
+拿到证据 ID 后回读：
+
+```javascript
+recall_read({ "evidenceId": "event:<base64url-id>" })
+```
+
+- 事件和版本默认按 L2 读取，按 UTF-8 字节分页，单页不超过 8 KiB；
+- `next` 是下一页偏移，`hasMore` 表示是否还有后续；
+- `sha256` 用于校对重组结果；
+- 资源默认返回 L0 摘要（标题、类型、大小、`sha256`、提取式前缀），`layer:"L1"` 返回有界段落概览，`layer:"L2"` 返回分页正文；
+- `view:"event"` 读取原始事件视图，`view:"original"` 只用于已经核验的外置原件；
+- L0/L1 只适用于资源，且不能与 `offset`/`view` 同时使用。
+
+### 6. 继续工作
+
+按回读的证据继续，再以当前版本为基线保存下一版。`recall_resume` 的 `handoffIsStale` 为 `true` 时说明交接之后草稿又变过，需要重新交接。
+
+## 九个 recall 工具
+
+插件只在 DSH 会话内注册这 9 个工具。`recall_status` 与 `recall_resume` 负责就绪检查和绑定；其余 7 个工具都要求当前会话已经绑定任务。
+
+| 工具 | 作用 | 常用调用 |
+| --- | --- | --- |
+| `recall_status` | 检查宿主、存储和已加载 Bundle 是否就绪 | `recall_status({})` |
+| `recall_resume` | 列出候选任务；用户确认后绑定并读取任务状态 | `recall_resume({})`、`recall_resume({ "confirmSelection": true })`、`recall_resume({ "taskId": "task-1", "includeHotSlice": true })` |
+| `recall_save` | 用七段草稿保存任务状态 | `recall_save({ "expectedRevisionId": null, "draft": { ... }, "requestId": "save-1" })` |
+| `recall_handoff` | 归档源会话，供其他会话接手 | `recall_handoff({ "expectedRevisionId": "<rev>", "evidenceIds": ["event:..."], "requestId": "handoff-1" })` |
+| `recall_search` | 在当前任务证据中按关键词检索 | `recall_search({ "query": "token", "sourceType": "tool-result" })` |
+| `recall_read` | 按证据 ID 分层读取或分页 | `recall_read({ "evidenceId": "resource:<uuid>", "layer": "L1" })` |
+| `recall_resource_list` | 列出当前任务可见的活动资源，不返回正文 | `recall_resource_list({ "limit": 20, "offset": 0 })` |
+| `recall_resource_save` | 追加资源，可指定父版本形成不可变版本链 | `recall_resource_save({ "label": "接口约定", "body": "...", "parent": null, "requestId": "res-1" })` |
+| `recall_propose_rule` | 提交项目规则草案，等待人工批准 | `recall_propose_rule({ "expectedRevisionId": null, "body": "所有迁移必须先写回滚脚本" })` |
+
+补充约束：
+
+- `expectedRevisionId` 在 `recall_save` 中可为 `null`（首次）或上一次的版本 ID；`recall_handoff` 中必填。
+- `evidenceIds` 最多 16 个；不要引用 `recall_search`/`recall_read` 的结果本身，要引用它们指向的来源。
+- `recall_resource_save` 的 `parent` 必须是本任务的活动资源；一个旧版本只能有一个后继。同文会标记 `possibleDuplicateOf` 但两条都保留。
+- `recall_propose_rule` 只是提案，操作者需用 `rule-show` 核对正文摘要，再用 `rule-approve` 批准。
+
+## 项目级与任务级边界
+
+- **项目**对应一个已登记的工作区根目录，任务属于项目。
+- **任务级资源**只对绑定该任务的会话可见；**项目级资源**（CLI 中任务参数写 `-`）对整个项目可见。
+- 一个会话同一时间只绑定一个任务。已绑定到其他任务时，读取、保存、交接和资源写入都会被拒绝；当前会话的绑定不能改写，换任务需要新会话。
+- 跨任务引用会被核验并拒绝：`sourceEvidenceId`、`parent`、草稿的 `evidenceIds` 都按当前绑定的项目和任务校验。
+- 作废是软删除，只设置 `withdrawnAt`/`withdrawnBy`。默认搜索和清单只返回活动版本；已知旧 ID 仍可按权限回读，并标出 `active`、`superseded` 或 `withdrawn`。
+
+管理命令（PowerShell 中 `<uuid>`、`<proposal-id>` 等尖括号占位必须加引号，否则会被当成重定向）：
+
+```powershell
+node .\dist\admin.js resource-add demo-project task-1 "接口约定" .\source.md
+node .\dist\admin.js resource-withdraw demo-project task-1 'resource:<uuid>'
+node .\dist\admin.js project-save demo-project - .\draft.json
+node .\dist\admin.js rule-show '<proposal-id>'
+node .\dist\admin.js rule-approve '<proposal-id>' '<body-sha256>'
+```
+
+## 历史数据：v1 与 v2
+
+- **v1** 只有基础资源表；**v2** 增加了写入者、来源会话、来源证据、父版本、作废信息和重复标记，并支持不可变版本链。
+- 当前 `schemaVersion` 为 `2`。v1 数据库在首次打开时于一个事务内原地升级，保留资源 ID、正文、草稿和交接引用；升级失败会整体回滚。
+- 旧 v1 JSONL 仍可导入。升级前请先备份数据库和已有 JSONL。
+
+## 数据目录（默认与覆盖）
+
+- 默认：`%USERPROFILE%\.sessionrecall`（非 Windows 为 `~/.sessionrecall`）。
+- 覆盖：`SESSIONRECALL_DATA_DIR`，必须是**绝对路径**，并让启动 DSH 的进程和管理命令使用同一个值。
+- 移动或迁移数据库前，先停止所有会访问它的 DSH 进程和查看器。优先用受控位置的 JSONL 导出，再导入到新的空数据目录；也可以停止后复制整个数据目录，或对 SQLite 做一致快照。SQLite 是二进制文件，运行中的 `-wal`/`-shm` 属于活动状态，不要只手工搬主文件。
+- Windows 上可以把数据目录放到其他磁盘（示例：`E:\memory-resource`），移动完成后同步修改环境变量。
+- `SESSIONRECALL_HOST_STORE_ID` 用于给不同的 DSH 日志存储指定稳定名称，默认根据 `DSH_HOME` 计算。
+- `SESSIONRECALL_SPILL_ROOT` 指定 DSH `spill-local` 的外置根目录，用于归档被宿主外置的超长工具结果。
+
+## 原始事件不是全盘读取
+
+SessionRecall 不直接遍历所有会话日志。它只处理：
+
+- 当前绑定项目和任务下、已归档水位以内的事件；
+- 交接时对活会话做一次固定观察，归档到 `cursor + 1` 的排他上界；
+- 宿主尚未归档的尾部，通过会话查询接口按任务授权检索，并校验归档摘要。
+
+继承事件必须能对上本任务的已验证归档，否则交接失败。归档之外的数据需要回到原来源核对；附件和宿主从未捕获的内容不在归档范围内。
+
+## 在线 SQLite 与备份（JSONL 是明文）
+
+数据库使用 WAL 模式与 `synchronous=FULL`，忙等 5 秒。运行中可能同时存在 `memory.sqlite`、`memory.sqlite-wal`、`memory.sqlite-shm`；只复制主文件可能丢最新事务；需要搬动数据库时先停止 DSH 和查看器，或改用下面的导出。
+
+**导出（当前库）：**
+
+```powershell
+$backup = 'E:\memory-resource\sessionrecall-backup.jsonl'   # 仓库外的受控目录
+node .\dist\admin.js export $backup
+```
+
+**导入（必须指向新的空数据目录）：**
+
+```powershell
+# 只对当前 PowerShell 及其子进程生效；换成恢复目录的绝对路径
+$env:SESSIONRECALL_DATA_DIR = 'E:\memory-resource\sessionrecall-restored'
+$backup = 'E:\memory-resource\sessionrecall-backup.jsonl'
+node .\dist\admin.js import $backup
+```
+
+不要把 `import` 指回原库或任何已有数据的目录：导入要求目标存储为空，否则会直接失败。要让目标 DSH 使用恢复后的库，用同一个绝对路径为该 DSH 进程设置 `SESSIONRECALL_DATA_DIR`（例如在启动脚本、服务配置或会话环境中注入），确保管理命令和 DSH 看到的是同一个目录。
+
+- SQLite 数据库是二进制文件；JSONL 是明文文本，可能包含完整会话内容、任务草稿、资源正文和工具输出。
+- 导出文件是 JSONL：首行是格式与 `schemaVersion` 头，中间逐行是表记录，末行是行数与 SHA-256 清单。
+- 导入要求目标存储为空，并会校验每行的证据 ID、摘要和规则提案摘要。
+- 备份 v1 库时，先用生成该 v1 库的旧版管理命令导出，或在停止 DSH/查看器后做 SQLite 一致快照；不要用新版 CLI 先打开它，否则打开时会升级为 v2。
+- 把备份保存在受控的本地目录，不要放在仓库根目录，也不要提交到 Git 或上传到公共位置。
+
+## 工作区与 Git 隐私
+
+- 数据目录必须在登记的项目之外；把数据目录放进项目会被 `project-add` 拒绝。
+- 仓库的 `.gitignore` 忽略 `dist/`、`node_modules/`、本机运行痕迹和 Python `__pycache__`；规划、调研与实测材料不在仓库中。
+- 归档可能包含完整会话内容。备份、导出的 JSONL 和实验数据都应放在仓库外。
+- 公开文档、截图和 issue 中不要写入真实用户目录、私有项目名或会话内容。
+
+## 记忆查看器
+
+源码仓库附带一个离线只读查看器，用于在命令行之外浏览本地数据库：
+
+```powershell
+python -B scripts/memory-viewer.py
+python -B scripts/memory-viewer.py --db E:\memory-resource\memory.sqlite
+```
+
+- 需要 Python 3.12+ 和 Tk（已在 Python 3.12 上验证）。
+- 直接读取 SQLite v1/v2，只读、离线，不启动 DSH；可在 GUI 中选择或切换数据库文件，无效路径不会创建新文件。
+- 可浏览任务草稿、项目规则、资源及其版本历史/作废状态、交接记录和归档证据；列表与正文分页显示，中文与表情正常。
+- 已在 Python 3.12 上验收：v1/v2 库、GUI 选库/切库、无效路径、中文/表情、列表/正文分页、资源历史/作废、长外置结果完整分页、16,500,015 字节资源、运行中 WAL 可读，以及只读打开前后主库与 WAL 摘要不变。
+- 它是源码仓库附带程序，不随 Bundle 安装到 DSH profile。
+
+## 常见排错
+
+| 现象 | 处理 |
+| --- | --- |
+| `recall_status` 的 `entry` 不是 `dist/dsh-adapter/index.js`，或版本对不上 | 重新构建并替换安装目录中的 `dist/`，重启 Desktop 后再核对 `bundleVersion`、`schemaVersion`、`entry` |
+| `Session workspace has no unambiguous SessionRecall project registration` | 当前工作目录不是已登记项目根，或落在多个登记的根之间；用绝对路径重新 `project-add`，并在项目内启动会话 |
+| `Project must be a directory and must not contain SessionRecall data` | 工作区路径不存在，或数据目录被放进了项目；把数据目录移到项目外 |
+| 首次绑定被拒绝 | 只有一个候选、模型自填 `taskId`、散文或历史消息都不算确认；改用 `confirmSelection: true`，或让用户单独发一行 `继续任务 task-1` |
+| `This Session is bound to a different task` | 当前会话已绑定其他任务；当前会话的绑定不能改写，请在同一任务的新会话中操作 |
+| `Save the current revision before starting a handoff` | 先保存当前版本，再把返回的 `revisionId` 传给 `recall_handoff` |
+| `No durability listener participated; handoff is retryable` | 宿主未完成持久化，沿用原 `requestId` 重试 |
+| 交接报告外置原件缺失或 `preview-only` | 配置 DSH 的 `spill-local` 根目录，并给 DSH 进程设置同一个绝对 `SESSIONRECALL_SPILL_ROOT` |
+| 版本冲突 | 先 `recall_resume` 读取当前版本，合并后再以新版本保存 |
+| 资源 L0/L1 报错 | L0/L1 只适用于资源，且不能与 `offset`/`view` 组合 |
+| 备份导入失败 | 目标存储必须为空；JSONL 的行数或摘要校验不通过时不要手工改行 |
+
+需要给 Agent 与操作者不同的权限时，在目标 profile 内把 Agent 的文件和终端权限限制到工作区。如果让 Agent 与操作者共用同一个 OS 用户并拥有任意执行权限，规则数据库也处于该权限范围内。
+
+## 测试
+
+```powershell
+npm test                       # 构建并运行 Node 测试
+./scripts/test-host.ps1        # 隔离 Headless 三会话接续
+./scripts/test-host.ps1 -Spill # 验证外置工具结果的分页与重组
+./scripts/test-desktop.ps1     # 隔离 Desktop 三会话接续
+```
+
+`npm test` 覆盖接续、任务隔离、资源分层/清单/版本/作废/审计、检索排序与来源过滤、v1 升级、旧 JSONL 导入、原文分页、失败水位、规则审批和备份恢复。宿主脚本使用离线脚本响应，真实模型和桌面 profile 的权限验收需要单独进行。
+
+本轮在基线提交上确认的脱敏统计、复现方式和限制记录在内部测试材料中，不随仓库发布。
+
+## 文档
+
+需求、分阶段实现方案与调研报告属于内部工作文档，不随仓库发布。
+
+实现与验收依据以仓库内测试脚本和当前源码行为为准。

@@ -1,0 +1,3 @@
+- insert:
+    - id: session-recall
+      name: dsh-session-recall
