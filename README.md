@@ -21,12 +21,14 @@ SessionRecall 是 DeepSeek Harness（DSH）的本地工作接续 Bundle。它把
 - 交接时把源会话已经持久化的事件归档到本地，记录归档水位，供后续会话检索和回读。
 - 新会话列出候选任务；首次绑定必须由用户本人确认，模型不能自行绑定。
 - 支持关键词检索、按证据 ID 分层回读、资源清单、资源版本与软作废、项目规则提案。
+- 支持标记化的教程资源：用户明确要求时由模型主动用 `tutorialOnly` 检索，默认搜索与清单不会带出教程。
 - 支持 JSONL 导出/导入，便于备份和迁移。
 - 源码仓库附带一个离线只读的 SQLite 查看器。
 
 ## 当前边界
 
 - v1 只做显式保存、人工交接和显式绑定。**不会**自动摘要、自动交接或自动认领任务。
+- 教程同样不是被动搜索：没有监听、自动匹配、跨项目共享或全局教程库；只有用户要求时，模型才会显式传 `tutorialOnly:true`。
 - 语义检索、关系图、多模型调度、自动交接和专用前端不在当前范围内，属于后续阶段。
 - 检索与回读按当前绑定的项目和任务授权，只覆盖该任务可访问的已归档证据与宿主可查询尾部；不是对本机全部历史的全盘读取。
 - 宿主未捕获的数据、附件、以及没有配置外置根目录的超长工具结果，可能只能看到预览；交接会在必需原件缺失时失败并保留上次水位。
@@ -165,7 +167,7 @@ recall_resume({ "taskId": "task-1", "includeHotSlice": true })
 recall_search({ "query": "314159", "sourceType": "tool-result" })
 ```
 
-`recall_search` 默认把资源正文和真实工具结果排在聊天提及与草稿之前，最多返回 10 条；`limited` 表示还有未返回的匹配，`unavailableHostSessions` 表示有宿主会话未能查询。`sourceType` 可选值为 `resource`、`tool-result`、`tool-call`、`chat-message`、`draft`。
+`recall_search` 默认把资源正文和真实工具结果排在聊天提及与草稿之前，最多返回 10 条；`limited` 表示还有未返回的匹配，`unavailableHostSessions` 表示有宿主会话未能查询。`sourceType` 可选值为 `resource`、`tool-result`、`tool-call`、`chat-message`、`draft`。`tutorialOnly:true` 是教程专用开关，只查活动教程资源，详见下文「教程资源（用户要求时主动检索）」。
 
 拿到证据 ID 后回读：
 
@@ -194,10 +196,10 @@ recall_read({ "evidenceId": "event:<base64url-id>" })
 | `recall_resume` | 列出候选任务；用户确认后绑定并读取任务状态 | `recall_resume({})`、`recall_resume({ "confirmSelection": true })`、`recall_resume({ "taskId": "task-1", "includeHotSlice": true })` |
 | `recall_save` | 用七段草稿保存任务状态 | `recall_save({ "expectedRevisionId": null, "draft": { ... }, "requestId": "save-1" })` |
 | `recall_handoff` | 归档源会话，供其他会话接手 | `recall_handoff({ "expectedRevisionId": "<rev>", "evidenceIds": ["event:..."], "requestId": "handoff-1" })` |
-| `recall_search` | 在当前任务证据中按关键词检索 | `recall_search({ "query": "token", "sourceType": "tool-result" })` |
+| `recall_search` | 在当前任务证据中按关键词检索；`tutorialOnly:true` 只查教程 | `recall_search({ "query": "token", "sourceType": "tool-result" })`、`recall_search({ "query": "端口占用", "tutorialOnly": true })` |
 | `recall_read` | 按证据 ID 分层读取或分页 | `recall_read({ "evidenceId": "resource:<uuid>", "layer": "L1" })` |
-| `recall_resource_list` | 列出当前任务可见的活动资源，不返回正文 | `recall_resource_list({ "limit": 20, "offset": 0 })` |
-| `recall_resource_save` | 追加资源，可指定父版本形成不可变版本链 | `recall_resource_save({ "label": "接口约定", "body": "...", "parent": null, "requestId": "res-1" })` |
+| `recall_resource_list` | 列出当前任务可见的活动资源，不返回正文；`tutorialOnly:true` 只列教程 | `recall_resource_list({ "limit": 20, "offset": 0 })`、`recall_resource_list({ "tutorialOnly": true })` |
+| `recall_resource_save` | 追加资源，可指定父版本形成不可变版本链；教程按 Markdown 模板校验 | `recall_resource_save({ "label": "接口约定", "body": "...", "parent": null, "requestId": "res-1" })` |
 | `recall_propose_rule` | 提交项目规则草案，等待人工批准 | `recall_propose_rule({ "expectedRevisionId": null, "body": "所有迁移必须先写回滚脚本" })` |
 
 补充约束：
@@ -205,6 +207,8 @@ recall_read({ "evidenceId": "event:<base64url-id>" })
 - `expectedRevisionId` 在 `recall_save` 中可为 `null`（首次）或上一次的版本 ID；`recall_handoff` 中必填。
 - `evidenceIds` 最多 16 个；不要引用 `recall_search`/`recall_read` 的结果本身，要引用它们指向的来源。
 - `recall_resource_save` 的 `parent` 必须是本任务的活动资源；一个旧版本只能有一个后继。同文会标记 `possibleDuplicateOf` 但两条都保留。
+- 教程正文必须带首行标记和八个必填节；教程父版本的后继必须仍是教程，普通父版本的后继不能加标记。要整理旧资料，另存一条不带 `parent` 的新教程。
+- `tutorialOnly:true` 只能与省略的 `sourceType` 或 `sourceType:"resource"` 组合，且不能带 `sessionId`；默认搜索与清单不返回教程。
 - `recall_propose_rule` 只是提案，操作者需用 `rule-show` 核对正文摘要，再用 `rule-approve` 批准。
 
 ## 项目级与任务级边界
@@ -223,6 +227,90 @@ node .\dist\admin.js resource-withdraw demo-project task-1 'resource:<uuid>'
 node .\dist\admin.js project-save demo-project - .\draft.json
 node .\dist\admin.js rule-show '<proposal-id>'
 node .\dist\admin.js rule-approve '<proposal-id>' '<body-sha256>'
+```
+
+## 教程资源（用户要求时主动检索）
+
+教程仍是普通 Resource：同一个项目/任务授权、同一张表、同一条版本与作废链路，不新增库字段，也不改变 SQLite schema。区别只有正文格式和检索开关。
+
+### 正文模板
+
+正文是 UTF-8 Markdown，首行必须精确为：
+
+```markdown
+<!-- sessionrecall:tutorial:v1 -->
+```
+
+首行标记就是类型判别；正文别处出现同一串不算教程，未标记的旧资源也不会被自动升级。标记之后必须有八个二级节，每节只出现一次且正文非空。围栏代码块里的 `## 标题` 按代码内容处理，不会被当成真实节标题。
+
+| 节 | 要求 |
+| --- | --- |
+| `## 类型` | 仅一行：`工具问题`、`用户习惯` 或 `项目流程` |
+| `## 适用范围` | 项目、任务或环境边界 |
+| `## 关键词` | 用户可能用来查教程的词 |
+| `## 何时使用` | 触发条件 |
+| `## 操作步骤` | 可执行步骤，可以含代码示例 |
+| `## 验证方式` | 如何确认有效；写入最后一次验证日期，没复测要明确注明 |
+| `## 例外或停止条件` | 何时停止并交回用户 |
+| `## 来源` | 工具证据 ID、会话或操作者 |
+
+可直接复制的合成例子（**尚未实机复测**，仅演示格式；日期与结论按实际环境填写）：
+
+```markdown
+<!-- sessionrecall:tutorial:v1 -->
+# 本地端口占用排查
+
+## 类型
+工具问题
+
+## 适用范围
+本项目的本地开发服务，不适用于生产环境。
+
+## 关键词
+端口占用, EADDRINUSE, 本地服务
+
+## 何时使用
+用户明确要求查这个错误的已存解决办法，且启动日志出现 EADDRINUSE。
+
+## 操作步骤
+1. 运行 `netstat -ano | findstr :3000` 找到 PID。
+2. 核对 PID 对应的进程，先请用户确认，再结束该进程。
+3. 重新启动服务。
+
+## 验证方式
+示例尚未实机复测；首次使用前请在当前环境确认服务能重新启动且端口可连接，并补写实际验证日期。
+
+## 例外或停止条件
+PID 属于其他用户或系统服务时停止，交回用户确认。
+
+## 来源
+合成示例；本次会话的工具输出。
+```
+
+### 保存、检索与回读
+
+- 保存用 `recall_resource_save`；操作者用 `resource-add`。两条链路共用同一个 Store 写入入口和同一套模板校验。
+- 用户明确要求“查教程”或“查这个问题的已存解决办法”时，模型才传 `tutorialOnly:true`。教程内容是参考资料，当前用户指令优先。
+- `tutorialOnly:true` 只返回当前任务和项目级的活动教程，不返回普通资源或宿主事件；`sourceType` 只能省略或写 `resource`，与 `sessionId` 组合会报错。
+- `recall_resource_list` 的 `tutorialOnly:true` 用同一过滤分页，`total` 与分页结果一致。
+- 缺省或 `tutorialOnly:false` 的搜索和清单不返回教程；未标记的原有资源行为不变。
+- 已知证据 ID 仍可用 `recall_read` 按 L0/L1/L2 回读；`recall_resume` 的 `hotSlice` 不展开教程正文，引用只用于定位，需要时再按 ID 回读。
+- 版本链保持标记一致：教程父版本的后继也必须是教程，普通父版本的后继不能突然加标记。要把普通资料整理成教程，另存一条新的教程资源（不传 `parent`）。
+- 教程的作废、被替代和跨任务/跨项目拒绝与普通资源相同。
+
+```javascript
+recall_resource_save({ "label": "本地端口占用排查", "body": "<完整教程 Markdown>", "requestId": "tutorial-1" })
+recall_search({ "query": "端口占用", "tutorialOnly": true })
+recall_resource_list({ "tutorialOnly": true, "limit": 20, "offset": 0 })
+recall_read({ "evidenceId": "resource:<uuid>", "layer": "L1" })
+```
+
+命令行录入与既有新增/作废一致；项目级把任务参数写 `-`：
+
+```powershell
+node .\dist\admin.js resource-add demo-project - "本地端口占用排查" .\tutorial.md
+node .\dist\admin.js resource-add demo-project task-1 "任务教程" .\tutorial.md
+node .\dist\admin.js resource-withdraw demo-project - 'resource:<uuid>'
 ```
 
 ## 历史数据：v1 与 v2
@@ -327,7 +415,7 @@ npm test                       # 构建并运行 Node 测试
 ./scripts/test-desktop.ps1     # 隔离 Desktop 三会话接续
 ```
 
-`npm test` 覆盖接续、任务隔离、资源分层/清单/版本/作废/审计、检索排序与来源过滤、v1 升级、旧 JSONL 导入、原文分页、失败水位、规则审批和备份恢复。宿主脚本使用离线脚本响应，真实模型和桌面 profile 的权限验收需要单独进行。
+`npm test` 覆盖接续、任务隔离、资源分层/清单/版本/作废/审计、检索排序与来源过滤、教程模板与显式检索、v1 升级、旧 JSONL 导入、原文分页、失败水位、规则审批和备份恢复。宿主脚本使用离线脚本响应，真实模型和桌面 profile 的权限验收需要单独进行。
 
 本轮在基线提交上确认的脱敏统计、复现方式和限制记录在内部测试材料中，不随仓库发布。
 

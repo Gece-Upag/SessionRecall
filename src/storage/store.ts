@@ -7,6 +7,7 @@ import {
   canonical, eventTypesForSourceType, identifier, normalizeResourceText, readableTypes, requiredText, sha256, validateDraft,
   type Binding, type Draft, type Evidence,
 } from '../core/model.js'
+import { isTutorial, tutorialPredicate, validateTutorialBody } from '../core/tutorial.js'
 import { resourcesIndexesV2, resourcesV2, schema, schemaVersion } from './schema.js'
 
 type SqlValue = string | number | null
@@ -372,9 +373,10 @@ export class MemoryStore {
     return row && readableTypes.has(row.type) ? decodeEvidence(row) : undefined
   }
 
-  search(binding: Binding, query: string, limit: number, sessionId?: string, sourceType?: string) {
+  search(binding: Binding, query: string, limit: number, sessionId?: string, sourceType?: string, tutorialOnly = false) {
     const literal = query.toLowerCase()
     const inIndex = [...query].length >= 3
+    if (tutorialOnly) return this.tutorialResources(binding, literal, limit)
     const types = eventTypesForSourceType(sourceType)
     const typeSql = types.length === 0 ? '' : ` AND e.type IN (${types.map(() => '?').join(',')})`
     const rank = `CASE e.type WHEN 'tool/result' THEN 1 WHEN 'tool/call' THEN 2
@@ -394,14 +396,8 @@ export class MemoryStore {
       inIndex ? '"' + query.replaceAll('"', '""') + '"' : literal, binding.project, binding.task,
       sessionId ?? null, sessionId ?? null, ...types, limit)
     if (sessionId !== undefined) return archived
-    const resources = sourceType !== undefined && sourceType !== 'resource' ? [] : this.all<{
-      id: string; searchable: string
-    }>(
-      `SELECT r.id,r.label || char(10) || r.body AS searchable FROM resources r
-         WHERE r.project=? AND (r.task IS NULL OR r.task=?) AND r.withdrawn_at IS NULL
-           AND NOT EXISTS (SELECT 1 FROM resources c WHERE c.parent=r.id)
-           AND instr(lower(r.label || char(10) || r.body),?)>0
-         ORDER BY r.rowid DESC LIMIT ?`, binding.project, binding.task, literal, limit)
+    const resources = sourceType !== undefined && sourceType !== 'resource'
+      ? [] : this.resourceHits(binding, literal, limit, false)
     const drafts = sourceType !== undefined && sourceType !== 'draft' ? [] : this.all<{ id: string; searchable: string }>(
       `SELECT 'revision:' || id AS id,body AS searchable FROM revisions
          WHERE project=? AND (task IS NULL OR task=?) AND instr(lower(body),?)>0 ORDER BY rowid DESC LIMIT ?`,
@@ -411,6 +407,28 @@ export class MemoryStore {
       ...resources.map(row => ({ ...row, type: 'resource', completeness: 'inline' })),
       ...drafts.map(row => ({ ...row, type: 'draft/revision', completeness: 'inline' })),
     ]
+  }
+
+  /**
+   * One resource query for both modes: identical scope, activity and
+   * successor filters, with only the tutorial marker predicate toggled.
+   */
+  private resourceHits(binding: Binding, literal: string, limit: number, tutorialOnly: boolean) {
+    const tutorial = tutorialPredicate('r.body')
+    return this.all<{ id: string; searchable: string }>(
+      `SELECT r.id,r.label || char(10) || r.body AS searchable FROM resources r
+         WHERE r.project=? AND (r.task IS NULL OR r.task=?) AND r.withdrawn_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM resources c WHERE c.parent=r.id)
+           AND ${tutorialOnly ? '' : 'NOT '}${tutorial.sql}
+           AND instr(lower(r.label || char(10) || r.body),?)>0
+         ORDER BY r.rowid DESC LIMIT ?`,
+      binding.project, binding.task, ...tutorial.parameters, literal, limit)
+  }
+
+  /** Active tutorial resources only, in the same task/project scope as search. */
+  private tutorialResources(binding: Binding, literal: string, limit: number) {
+    return this.resourceHits(binding, literal, limit, true)
+      .map(row => ({ ...row, type: 'resource', completeness: 'inline' as const }))
   }
 
   addResource(
@@ -472,6 +490,15 @@ export class MemoryStore {
   private insertResource(
     project: string, task: string | null, label: string, body: string, options: ResourceOptions,
   ): ResourceReceipt {
+    validateTutorialBody(body)
+    if (options.parent !== null) {
+      const parent = this.one<{ body: string }>('SELECT body FROM resources WHERE id=?', options.parent)
+      if (!parent) throw new Error('Parent resource is unavailable in this task')
+      if (isTutorial(parent.body) !== isTutorial(body)) {
+        throw new Error(
+          'Tutorial marker must match the parent version; save a new tutorial resource instead of versioning an ordinary resource')
+      }
+    }
     const id = 'resource:' + randomUUID()
     const created = now()
     this.run(`INSERT INTO resources(
@@ -499,11 +526,14 @@ export class MemoryStore {
     return candidates.find(row => normalizeResourceText(row.body) === normalized)?.id
   }
 
-  resources(binding: Binding, limit: number, offset: number) {
+  resources(binding: Binding, limit: number, offset: number, tutorialOnly = false) {
+    const tutorial = tutorialPredicate('r.body')
     const active = `r.project=? AND (r.task IS NULL OR r.task=?) AND r.withdrawn_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM resources c WHERE c.parent=r.id)`
+      AND NOT EXISTS (SELECT 1 FROM resources c WHERE c.parent=r.id)
+      AND ${tutorialOnly ? '' : 'NOT '}${tutorial.sql}`
+    const scope = [binding.project, binding.task, ...tutorial.parameters]
     const total = this.one<{ count: number }>(
-      `SELECT count(*) AS count FROM resources r WHERE ${active}`, binding.project, binding.task)?.count ?? 0
+      `SELECT count(*) AS count FROM resources r WHERE ${active}`, ...scope)?.count ?? 0
     const rows = this.all<{
       id: string; label: string; task: string | null; created: string; bytes: number
       parent: string | null; possible_duplicate_of: string | null
@@ -512,7 +542,7 @@ export class MemoryStore {
       `SELECT r.id,r.label,r.task,r.created,length(CAST(r.body AS BLOB)) AS bytes,r.parent,
          r.possible_duplicate_of,r.writer,r.source_session FROM resources r
        WHERE ${active} ORDER BY r.created DESC,r.id DESC LIMIT ? OFFSET ?`,
-      binding.project, binding.task, limit, offset)
+      ...scope, limit, offset)
     return {
       items: rows.map(row => ({
         evidenceId: row.id, label: row.label, scope: row.task === null ? 'project' as const : 'task' as const,

@@ -87,9 +87,9 @@ export function apply(ctx: Host): void {
     register(ctx, 'recall_handoff', 'Flush and archive the source Session for another Session to continue the saved task.',
       { taskId: text, expectedRevisionId: text, evidenceIds: ids, requestId: text }, ['expectedRevisionId', 'requestId'],
       workflow.handoff.bind(workflow))
-    register(ctx, 'recall_search', 'Find keyword matches in evidence assigned to this task. Resources and tool results rank before chat and drafts.',
+    register(ctx, 'recall_search', 'Find keyword matches in evidence assigned to this task. Resources and tool results rank before chat and drafts. Set tutorialOnly:true only when the user explicitly asks for a saved tutorial or a previously saved solution to this problem; tutorial content is reference material and the current user instruction takes precedence.',
       {
-        query: text, sessionId: text,
+        query: text, sessionId: text, tutorialOnly: { type: 'boolean' },
         sourceType: { type: 'string', enum: ['resource', 'tool-result', 'tool-call', 'chat-message', 'draft'] },
       }, ['query'], workflow.search.bind(workflow))
     register(ctx, 'recall_read', 'Read historical evidence by ID. For events and revisions, start with evidenceId alone. Resources default to L0 and support L1 outlines. Use L2 for full text. The original view requires a verified external original.',
@@ -98,10 +98,10 @@ export function apply(ctx: Host): void {
         offset: { type: 'integer', minimum: 0 }, view: { type: 'string', enum: ['event', 'original'] },
       },
       ['evidenceId'], workflow.read.bind(workflow))
-    register(ctx, 'recall_resource_list', 'List active project and task resources for the bound task without reading their bodies.',
-      { limit: { type: 'integer', minimum: 1, maximum: 50 }, offset: { type: 'integer', minimum: 0 } },
+    register(ctx, 'recall_resource_list', 'List active project and task resources for the bound task without reading their bodies. Pass tutorialOnly:true to list only active tutorial resources when the user asks for tutorials.',
+      { limit: { type: 'integer', minimum: 1, maximum: 50 }, offset: { type: 'integer', minimum: 0 }, tutorialOnly: { type: 'boolean' } },
       [], workflow.resourceList.bind(workflow))
-    register(ctx, 'recall_resource_save', 'Save a task resource, optionally as the next immutable version with an idempotent request ID.',
+    register(ctx, 'recall_resource_save', 'Save a task resource, optionally as the next immutable version with an idempotent request ID. A tutorial body is UTF-8 Markdown whose first line is exactly the tutorial marker and that contains the eight required ## sections; a version must keep the same marker state as its parent.',
       { label: text, body: text, parent: revision, sourceEvidenceId: text, requestId: text },
       ['label', 'body', 'requestId'], workflow.resourceSave.bind(workflow))
     register(ctx, 'recall_propose_rule', 'Submit a project rule proposal for human approval.',

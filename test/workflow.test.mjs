@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { canonical, eventId, sha256 } from '../dist/core/model.js'
+import { tutorialMarker, validateTutorialBody } from '../dist/core/tutorial.js'
 import { apply } from '../dist/dsh-adapter/index.js'
 import { isRecallCall } from '../dist/dsh-adapter/evidence.js'
 import { startupHint, startupSource } from '../dist/dsh-adapter/startup-hint.js'
@@ -39,6 +40,7 @@ function harness(t) {
   const inherited = new Map()
   let questions
   let flush = () => true
+  let hostQueries = 0
   const ctx = {
     get(name) {
       return name === 'userQuestions' && questions !== undefined ? { ask: request => questions(request) } : undefined
@@ -54,6 +56,7 @@ function harness(t) {
         }
       },
       async filterEvents(id, filters) {
+        hostQueries++
         const query = filters.find(filter => filter.kind === 'text').text
         const start = filters.find(filter => filter.kind === 'seq').from
         return (logs.get(id) ?? []).filter(event => event.seq >= start && JSON.stringify(event).includes(query))
@@ -91,6 +94,7 @@ function harness(t) {
   const workflow = new Workflow(ctx, store, spill, 'testhost')
   return {
     root, project, spill, store, workflow, create, bind, append, appendEvent, userMessage, invoke, logs,
+    hostQueries: () => hostQueries,
     setFlush(fn) { flush = fn },
     setQuestions(fn) { questions = fn },
     setInherited(id, count) { inherited.set(id, count) },
@@ -1101,4 +1105,217 @@ test('operator CLI records writer/source and reports missing source files', asyn
     final.close()
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+const tutorialSections = ['类型', '适用范围', '关键词', '何时使用', '操作步骤', '验证方式', '例外或停止条件', '来源']
+function tutorialBody({ newline = '\n', type = '工具问题', omit, empty, duplicate } = {}) {
+  const values = {
+    '类型': type,
+    '适用范围': '本项目的本地开发环境；不适用于生产。',
+    '关键词': '蓝鲸, 314159, 端口占用',
+    '何时使用': '用户明确要求查询已存教程时。',
+    '操作步骤': '1. 打开证据\n2. 核对参数',
+    '验证方式': '最后一次验证：2026-11-25，已复测。',
+    '例外或停止条件': '需要生产权限时停止并交回用户。',
+    '来源': '本次会话的工具输出。',
+  }
+  const lines = [tutorialMarker]
+  for (const name of tutorialSections) {
+    if (name === omit) continue
+    lines.push(`## ${name}`, name === empty ? '' : values[name])
+    if (name === duplicate) lines.push(`## ${name}`, values[name])
+  }
+  return lines.join(newline)
+}
+
+test('tutorial resources keep the marked template and answer only explicit queries', async t => {
+  const { workflow, store, create } = harness(t)
+  const a = create('A')
+  await workflow.resume({ taskId: 'v1' }, a)
+
+  const ordinary = store.addResource('p', 'v1', '普通资料', '蓝鲸 常规说明 314159')
+  await assert.rejects(workflow.resourceSave({
+    label: '缺节', body: tutorialBody({ omit: '验证方式' }), requestId: 'tut-bad-missing',
+  }, a), /Tutorial/)
+  await assert.rejects(workflow.resourceSave({
+    label: '空节', body: tutorialBody({ empty: '操作步骤' }), requestId: 'tut-bad-empty',
+  }, a), /Tutorial/)
+  await assert.rejects(workflow.resourceSave({
+    label: '重复节', body: tutorialBody({ duplicate: '来源' }), requestId: 'tut-bad-duplicate',
+  }, a), /Tutorial/)
+  await assert.rejects(workflow.resourceSave({
+    label: '坏类型', body: tutorialBody({ type: '其他类型' }), requestId: 'tut-bad-kind',
+  }, a), /Tutorial/)
+  assert.throws(() => store.addResource('p', 'v1', 'CLI 坏教程', tutorialBody({ omit: '来源' })), /Tutorial/)
+  assert.doesNotThrow(() => validateTutorialBody(tutorialMarker
+    + '\n## 类型\n工具问题\n## 适用范围\nx\n## 关键词\nx\n## 何时使用\nx'
+    + '\n## 操作步骤\n```markdown\n## 来源\n## 类型\n```\n## 验证方式\nx\n## 例外或停止条件\nx\n## 来源\nx'))
+  assert.throws(() => validateTutorialBody(tutorialMarker
+    + '\n## 类型\n工具问题\n## 适用范围\nx\n## 关键词\nx\n## 何时使用\nx'
+    + '\n## 操作步骤\n```markdown\n## 来源\n```\n## 验证方式\nx\n## 例外或停止条件\nx'), /requires a "## 来源"/)
+  assert.throws(() => validateTutorialBody(tutorialMarker
+    + '\n## 类型\n工具问题\n## 适用范围\nx\n## 关键词\nx\n## 何时使用\nx'
+    + '\n## 操作步骤\n```text\n```js\n## 来源\n```\n## 验证方式\nx\n## 例外或停止条件\nx'), /requires a "## 来源"/)
+  assert.throws(() => validateTutorialBody(tutorialMarker
+    + '\n## 类型\n工具问题\n## 适用范围\nx\n## 关键词\nx\n## 何时使用\nx'
+    + '\n## 操作步骤\n~~~\n~~~示例\n## 来源\n~~~\n## 验证方式\nx\n## 例外或停止条件\nx'), /requires a "## 来源"/)
+
+  const ids = {}
+  for (const [index, kind] of ['工具问题', '用户习惯', '项目流程'].entries()) {
+    const saved = await workflow.resourceSave({
+      label: `教程 ${kind}`,
+      body: tutorialBody({ type: kind, newline: index === 1 ? '\r\n' : '\n' }),
+      requestId: `tut-good-${index}`,
+    }, a)
+    ids[kind] = saved.evidenceId
+  }
+
+  const normal = await workflow.search({ query: '蓝鲸' }, a)
+  assert.deepEqual(normal.results.map(result => result.evidenceId), [ordinary.evidenceId])
+  assert.ok(!JSON.stringify(normal).includes(tutorialMarker))
+  const resourceOnly = await workflow.search({ query: '蓝鲸', sourceType: 'resource' }, a)
+  assert.deepEqual(resourceOnly.results.map(result => result.evidenceId), [ordinary.evidenceId])
+
+  const listed = await workflow.resourceList({ limit: 50 }, a)
+  assert.equal(listed.total, 1)
+  assert.deepEqual(listed.items.map(item => item.evidenceId), [ordinary.evidenceId])
+
+  const tutorials = []
+  let offset = 0
+  let total
+  while (offset !== null) {
+    const page = await workflow.resourceList({ limit: 2, offset, tutorialOnly: true }, a)
+    total ??= page.total
+    tutorials.push(...page.items.map(item => item.evidenceId))
+    offset = page.next
+  }
+  assert.equal(total, 3)
+  assert.deepEqual(new Set(tutorials), new Set(Object.values(ids)))
+
+  const explicit = await workflow.search({ query: '蓝鲸', tutorialOnly: true }, a)
+  assert.equal(explicit.results.length, 3)
+  assert.ok(explicit.results.every(result => Object.values(ids).includes(result.evidenceId)))
+  assert.ok(explicit.results.every(result => result.sourceType === 'resource'))
+  const explicitResource = await workflow.search({ query: '蓝鲸', tutorialOnly: true, sourceType: 'resource' }, a)
+  assert.equal(explicitResource.results.length, 3)
+  await assert.rejects(workflow.search({ query: '蓝鲸', tutorialOnly: true, sessionId: 'A' }, a), /sessionId/)
+  await assert.rejects(workflow.search({ query: '蓝鲸', tutorialOnly: true, sourceType: 'tool-result' }, a), /sourceType/)
+  await assert.rejects(workflow.search({ query: '蓝鲸', tutorialOnly: 'yes' }, a), /boolean/)
+
+  const l0 = await workflow.read({ evidenceId: ids['工具问题'] }, a)
+  assert.equal(l0.layer, 'L0')
+  assert.ok(l0.preview.startsWith(tutorialMarker))
+  const l1 = await workflow.read({ evidenceId: ids['用户习惯'], layer: 'L1' }, a)
+  assert.equal(l1.layer, 'L1')
+  assert.ok(l1.headings.includes('## 来源'))
+  const l2 = await workflow.read({ evidenceId: ids['项目流程'], layer: 'L2' }, a)
+  assert.equal(l2.text, tutorialBody({ type: '项目流程' }))
+})
+
+test('tutorial versions keep their marker, scope and hot-slice boundaries', async t => {
+  const { workflow, store, create } = harness(t)
+  const a = create('A')
+  await workflow.resume({ taskId: 'v1' }, a)
+  const first = await workflow.resourceSave({ label: '教程', body: tutorialBody(), requestId: 'tut-v1' }, a)
+  const second = await workflow.resourceSave({
+    label: '教程', body: tutorialBody({ type: '项目流程' }), parent: first.evidenceId, requestId: 'tut-v2',
+  }, a)
+  assert.equal(second.parent, first.evidenceId)
+  const only = await workflow.search({ query: '蓝鲸', tutorialOnly: true }, a)
+  assert.deepEqual(only.results.map(result => result.evidenceId), [second.evidenceId])
+
+  const ordinary = store.addResource('p', 'v1', '普通资源', '无关正文')
+  await assert.rejects(workflow.resourceSave({
+    label: '普通转教程', body: tutorialBody(), parent: ordinary.evidenceId, requestId: 'tut-mismatch-1',
+  }, a), /Tutorial marker/)
+  await assert.rejects(workflow.resourceSave({
+    label: '教程去标记', body: '没有标记的正文', parent: second.evidenceId, requestId: 'tut-mismatch-2',
+  }, a), /Tutorial marker/)
+
+  const converted = store.addResource('p', 'v1', '整理成教程', tutorialBody({ type: '用户习惯' }))
+  const projectTutorial = store.addResource('p', null, '项目教程', tutorialBody({ type: '项目流程' }))
+
+  const b = create('B', 'unrelated')
+  await workflow.resume({ taskId: 'unrelated' }, b)
+  const visible = await workflow.search({ query: '蓝鲸', tutorialOnly: true }, b)
+  assert.deepEqual(visible.results.map(result => result.evidenceId), [projectTutorial.evidenceId])
+
+  const other = { host: 'testhost', session: 'X', project: 'q', task: 'unrelated' }
+  assert.equal(store.evidence(other, projectTutorial.evidenceId), undefined)
+  assert.equal(store.search(other, '蓝鲸', 10, undefined, undefined, true).length, 0)
+  assert.equal(store.resources(other, 10, 0, true).total, 0)
+
+  store.withdrawResource('p', null, projectTutorial.evidenceId, 'operator')
+  assert.equal((await workflow.search({ query: '蓝鲸', tutorialOnly: true }, b)).results.length, 0)
+  const withdrawn = await workflow.read({ evidenceId: projectTutorial.evidenceId, layer: 'L0' }, b)
+  assert.equal(withdrawn.state, 'withdrawn')
+
+  const plain = store.addResource('p', 'v1', '普通一', '普通正文一')
+  await workflow.save({ requestId: 'tut-hot', expectedRevisionId: null,
+    draft: { ...draft, evidenceIds: [first.evidenceId, second.evidenceId, converted.evidenceId, plain.evidenceId] } }, a)
+  const state = await workflow.resume({ taskId: 'v1', includeHotSlice: true }, a)
+  assert.equal(state.hotSlice.length, 1)
+  assert.equal(state.hotSlice[0].evidenceId, plain.evidenceId)
+  assert.equal(state.hotSliceStatus.reason, 'some-tutorial-reference-only')
+  assert.ok(!JSON.stringify(state).includes(tutorialMarker))
+})
+
+test('tutorial-only search never reads host events', async t => {
+  const { workflow, create, append, hostQueries } = harness(t)
+  const a = create('A')
+  await workflow.resume({ taskId: 'v1' }, a)
+  append('A', '教程指引 蓝鲸 314159', 'assistant/message')
+  const empty = await workflow.search({ query: '蓝鲸', tutorialOnly: true }, a)
+  assert.deepEqual(empty.results, [])
+  assert.equal(hostQueries(), 0)
+  const saved = await workflow.resourceSave({ label: '缓存教程', body: tutorialBody(), requestId: 'tut-host' }, a)
+  assert.equal(hostQueries(), 0)
+  const found = await workflow.search({ query: '蓝鲸', tutorialOnly: true }, a)
+  assert.deepEqual(found.results.map(result => result.evidenceId), [saved.evidenceId])
+  assert.equal(hostQueries(), 0)
+  const normal = await workflow.search({ query: '蓝鲸' }, a)
+  assert.ok(normal.results.some(result => result.type === 'assistant/message'))
+  assert.equal(hostQueries(), 1)
+})
+
+test('operator CLI accepts a marked tutorial and rejects a broken template', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'sessionrecall-cli-tutorial-'))
+  const project = join(root, 'project')
+  const data = join(root, 'data')
+  mkdirSync(project)
+  const store = new MemoryStore(data)
+  try {
+    store.registerProject('p', project)
+    store.addTask('p', 'v1')
+  } finally {
+    store.close()
+  }
+  const env = { ...process.env, SESSIONRECALL_DATA_DIR: data }
+  const good = join(root, 'tutorial.md')
+  writeFileSync(good, tutorialBody(), 'utf8')
+  const added = spawnSync(process.execPath, [
+    join('dist', 'admin.js'), 'resource-add', 'p', '-', '项目教程', good,
+  ], { env, encoding: 'utf8' })
+  assert.equal(added.error, undefined)
+  assert.equal(added.status, 0, added.stderr)
+  const receipt = JSON.parse(added.stdout)
+  const binding = { host: 'testhost', session: 'A', project: 'p', task: 'v1' }
+  const reopened = new MemoryStore(data)
+  try {
+    assert.equal(reopened.evidence(binding, receipt.evidenceId).scope, 'project')
+    assert.equal(reopened.resources(binding, 10, 0).total, 0)
+    assert.equal(reopened.resources(binding, 10, 0, true).total, 1)
+  } finally {
+    reopened.close()
+  }
+
+  const bad = join(root, 'broken.md')
+  writeFileSync(bad, tutorialBody({ omit: '关键词' }), 'utf8')
+  const rejected = spawnSync(process.execPath, [
+    join('dist', 'admin.js'), 'resource-add', 'p', 'v1', '坏教程', bad,
+  ], { env, encoding: 'utf8' })
+  assert.equal(rejected.error, undefined)
+  assert.notEqual(rejected.status, 0)
+  assert.match(rejected.stderr, /Tutorial/)
+  rmSync(root, { recursive: true, force: true })
 })

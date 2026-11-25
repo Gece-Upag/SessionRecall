@@ -4,6 +4,7 @@ import {
   canonical, eventId, eventTypesForSourceType, evidenceIds, identifier, pageEvidence, parseEventId, readableTypes, requiredText,
   resourceOverview, resourceSummary, sha256, validateDraft, type Binding, type Evidence, type EventRecord,
 } from '../core/model.js'
+import { isTutorial } from '../core/tutorial.js'
 import { MemoryStore } from '../storage/store.js'
 import { eventEvidence, isRecallCall } from './evidence.js'
 import {
@@ -269,13 +270,20 @@ export class Workflow {
     if (input.includeHotSlice === true) {
       const refs = [...new Set([...(state.taskDraft?.draft.evidenceIds ?? []), ...(state.lastHandoff?.evidenceIds ?? [])])]
       let unavailable = 0
-      for (const [index, id] of refs.entries()) {
+      let tutorialSkipped = 0
+      for (const id of refs) {
         const evidence = this.store.evidence(binding, id)
         if (!evidence || evidence.derived || evidence.searchable === '') {
           unavailable++
           continue
         }
-        if (index >= 3 || remaining <= 0) continue
+        // A tutorial is reference material. A draft or handoff reference only
+        // locates it; the body is never expanded into the resume hot slice.
+        if (evidence.type === 'resource' && isTutorial(evidence.event)) {
+          tutorialSkipped++
+          continue
+        }
+        if (hotSlice.length >= 3 || remaining <= 0) continue
         const text = Array.from(evidence.searchable.slice(0, remaining * 2)).slice(0, remaining).join('')
         if (text === '') {
           unavailable++
@@ -289,9 +297,13 @@ export class Workflow {
       const reason = refs.length === 0
         ? 'no-evidence-ids'
         : hotSlice.length === 0
-          ? (unavailable > 0 ? 'evidence-unavailable' : 'budget-exhausted')
+          ? (unavailable > 0
+              ? 'evidence-unavailable'
+              : tutorialSkipped > 0 ? 'tutorial-reference-only' : 'budget-exhausted')
           : skipped > 0
-            ? (unavailable > 0 ? 'some-evidence-unavailable' : 'budget-exhausted')
+            ? (unavailable > 0
+                ? 'some-evidence-unavailable'
+                : tutorialSkipped > 0 ? 'some-tutorial-reference-only' : 'budget-exhausted')
             : undefined
       const action = reason === 'no-evidence-ids'
         ? 'Save evidenceIds in the draft or pass them to recall_handoff, then retry.'
@@ -299,9 +311,11 @@ export class Workflow {
           ? 'Run recall_search or check the task binding; the referenced evidence is not archived for this task.'
           : reason === 'some-evidence-unavailable'
             ? 'Read the unavailable evidence directly or refresh the handoff archive, then retry.'
-            : reason === 'budget-exhausted'
-              ? 'Read the evidence IDs directly with recall_read; the hot-slice budget is full.'
-              : undefined
+            : reason === 'tutorial-reference-only' || reason === 'some-tutorial-reference-only'
+              ? 'Tutorials are reference material; read the tutorial by evidence ID with recall_read when the user asks.'
+              : reason === 'budget-exhausted'
+                ? 'Read the evidence IDs directly with recall_read; the hot-slice budget is full.'
+                : undefined
       hotSliceStatus = {
         requested: true,
         state: hotSlice.length === 0 ? 'empty' : skipped > 0 ? 'partial' : 'ready',
@@ -426,8 +440,15 @@ export class Workflow {
     if (requestedSourceType !== undefined && !sourceTypes.has(requestedSourceType)) {
       throw new Error('sourceType must be resource, tool-result, tool-call, chat-message, or draft')
     }
-    const eventTypes = eventTypesForSourceType(requestedSourceType)
-    const local = this.store.search(binding, query, resultLimit + 1, sessionId, requestedSourceType)
+    const tutorialOnly = this.booleanOption(input.tutorialOnly, 'tutorialOnly')
+    if (tutorialOnly && sessionId !== undefined) {
+      throw new Error('tutorialOnly cannot be combined with sessionId')
+    }
+    if (tutorialOnly && requestedSourceType !== undefined && requestedSourceType !== 'resource') {
+      throw new Error('tutorialOnly requires sourceType to be "resource" or omitted')
+    }
+    const eventTypes = tutorialOnly ? [] : eventTypesForSourceType(requestedSourceType)
+    const local = this.store.search(binding, query, resultLimit + 1, sessionId, requestedSourceType, tutorialOnly)
     const sessions = eventTypes.length === 0 ? [] : this.store.sessions(binding.project, binding.task).filter(source =>
       source.host === this.hostId && (sessionId === undefined || source.session === sessionId))
     const native: { id: string; type: string; searchable: string; completeness: string }[] = []
@@ -505,7 +526,7 @@ export class Workflow {
     const { binding } = this.bound(exec)
     const limit = input.limit === undefined ? 20 : this.boundedInteger(input.limit, 'limit', 1, 50)
     const offset = input.offset === undefined ? 0 : this.boundedInteger(input.offset, 'offset', 0, Number.MAX_SAFE_INTEGER)
-    return this.store.resources(binding, limit, offset)
+    return this.store.resources(binding, limit, offset, this.booleanOption(input.tutorialOnly, 'tutorialOnly'))
   }
 
   async resourceSave(input: Input, exec: Execution) {
@@ -536,6 +557,12 @@ export class Workflow {
     }
     exec.signal?.throwIfAborted()
     return this.store.saveResource(binding, label, body, { parent, sourceEvidenceId }, key)
+  }
+
+  private booleanOption(value: unknown, name: string): boolean {
+    if (value === undefined) return false
+    if (typeof value !== 'boolean') throw new Error(`${name} must be a boolean`)
+    return value
   }
 
   private boundedInteger(value: unknown, name: string, min: number, max: number): number {
