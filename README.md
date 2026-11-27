@@ -1,6 +1,6 @@
 # SessionRecall
 
-SessionRecall 是 DeepSeek Harness（DSH）的本地工作接续 Bundle。它把「这个任务做到哪、为什么这么做、证据在哪」保存在本地 SQLite，并把宿主已经持久化的事件归档成可检索、可回读的证据。新会话在用户明确确认任务后，可以按同一任务继续工作。
+SessionRecall 是 DeepSeek Harness（DSH）的本地工作接续 Bundle。它把「这个任务做到哪、为什么这么做、证据在哪」保存在本地 SQLite，并把宿主已经持久化的事件归档成可检索、可回读的证据。新会话在用户明确确认任务后，可以按同一任务继续工作。同一套存储还可以通过独立的 Codex MCP 插件入口使用，详见后文「在 Codex 中使用」。
 
 > 这是一个源码级预览版本，仓库地址为 <https://github.com/Gece-Upag/SessionRecall>；尚未发布 npm 包，代码以 MIT 许可证发布。文中的路径与本机配置均为示例。
 
@@ -43,6 +43,7 @@ SessionRecall-engineering/
 │  ├─ dsh-adapter/           # 工具注册、绑定与确认、交接、启动提示
 │  └─ storage/               # SQLite 存储、schema、备份
 ├─ test/                     # node:test 测试
+├─ codex-plugin/             # Codex 插件源：清单、技能、MCP stdio 适配器
 ├─ scripts/                  # 构建脚本、隔离宿主测试、只读查看器
 ├─ locale/                   # 中英文元数据
 ├─ package.json
@@ -51,7 +52,7 @@ SessionRecall-engineering/
 └─ README.md
 ```
 
-`dist/` 由 `npm run build` 生成，不入库。仓库只包含插件源码、测试与脚本；规划、调研与实测材料属于内部工作文档，不随仓库发布。
+`dist/` 由 `npm run build` 生成，不入库；Codex 本地 marketplace 由 `npm run build:codex` 单独生成到 `dist/codex-marketplace/`，同样不入库。仓库只包含插件源码、测试与脚本；规划、调研与实测材料属于内部工作文档，不随仓库发布。
 
 ## 环境
 
@@ -63,8 +64,9 @@ SessionRecall-engineering/
 ## 构建与本地安装
 
 ```powershell
-npm test        # 构建后运行测试
-npm run build   # 只构建，产物在 dist/
+npm test              # 构建后运行测试
+npm run build         # 只构建 DSH Bundle，产物在 dist/
+npm run build:codex   # 只构建 Codex 本地 marketplace，产物在 dist/codex-marketplace/
 ```
 
 **新克隆的仓库可以直接 `npm run build`。** 但如果已安装 profile 的插件目录是指向某个开发仓库的 Windows 目录联接（Junction），不要在这个仓库里直接构建给 Desktop 用：改源码或重新构建会直接影响已安装实例，直接启动 Desktop 还可能让个人数据库提前升级。请在另一个完整副本中测试和构建。
@@ -84,6 +86,82 @@ recall_status({})
 - `sqlite`、`observeSession`、`flush`、`persistence`：宿主能力是否就绪。
 
 `entrySha256` 只覆盖入口文件本身。只改子模块且入口字节未变时摘要不会变化，因此它不能单独证明整包一致；需要整包校验时请对完整安装目录另行生成摘要。重启后再次核对，才能确认 Desktop 加载的是新构建。
+
+## 在 Codex 中使用（本地插件）
+
+仓库同时提供独立的 Codex MCP 入口：不依赖 DSH，不复制业务数据库，也不改动 DSH 的会话与工作流。插件与 DSH Bundle 共用同一个 `SESSIONRECALL_DATA_DIR`（默认 `%USERPROFILE%\.sessionrecall`）和 schema v2；已在共享库里归档的 DSH 证据可以在 Codex 中检索和回读。
+
+### 1. 构建可移动的本地 marketplace
+
+```powershell
+npm run build:codex
+# 产物：dist\codex-marketplace
+#   .agents\plugins\marketplace.json
+#   plugins\sessionrecall\.codex-plugin\plugin.json
+#   plugins\sessionrecall\.mcp.json
+#   plugins\sessionrecall\skills\sessionrecall\SKILL.md
+#   plugins\sessionrecall\runtime\{server.js,admin.js,...}
+```
+
+整个 `dist\codex-marketplace` 可以复制到任意固定路径，路径含空格或中文也可用。构建是离线的，不需要网络、API key 或新增依赖；它只写 `dist\codex-marketplace`，不会改动 `dist/dsh-adapter` 等 DSH 产物。
+
+### 2. 注册工作区（不需要安装 DSH）
+
+Codex 侧只从受信 host 的进程 cwd 定位项目，没有“注册项目”工具。先在项目之外准备数据目录，再用插件自带的共享 admin 入口登记：
+
+```powershell
+$market = 'D:\tools\sessionrecall-marketplace'   # 复制后的构建目录
+$workspace = 'D:\work\demo-project'              # 必须是绝对路径
+# 可选；默认 %USERPROFILE%\.sessionrecall。Codex 进程与管理命令必须使用同一个绝对目录。
+$env:SESSIONRECALL_DATA_DIR = 'D:\memory-resource\sessionrecall'
+
+node "$market\plugins\sessionrecall\runtime\admin.js" project-add demo-project $workspace
+node "$market\plugins\sessionrecall\runtime\admin.js" task-add demo-project task-1
+```
+
+同一物理目录不能重复登记，数据目录必须位于项目之外。`admin.js` 与 `admin.cmd` 都随插件构建输出。
+
+### 3. 安装本地 marketplace
+
+使用 Codex 原生本地 marketplace（实测 `codex-cli 0.167.0-alpha.3.2`）：
+
+```powershell
+codex plugin marketplace add "$market"
+codex plugin add sessionrecall@sessionrecall
+codex plugin list --marketplace sessionrecall
+```
+
+- marketplace 名固定为 `sessionrecall`，插件名也是 `sessionrecall`；安装缓存位于 Codex home 的 `plugins\cache\sessionrecall\sessionrecall\<版本>`。
+- 插件使用兼容清单 `.codex-plugin\plugin.json` + `.mcp.json`，由 Codex 以**线程工作区**为 cwd 启动 `node` 入口。入口脚本从 `CODEX_HOME`（未设置时回退 `%USERPROFILE%\.codex`）定位已安装运行时，同时接受 manifest 版本目录与 `local` 目录，不写死任何本机路径。
+- 若移动了构建目录或更换 `CODEX_HOME`，重新执行 `marketplace add` / `plugin add`，然后重启 Codex。
+- 在新会话确认 MCP 与技能可见：工具应列出 `recall_tasks`、`recall_bind`、`recall_resume`、`recall_save`、`recall_handoff`、`recall_search`、`recall_read`、`recall_resource_save`；技能在 Codex 中显示为 `sessionrecall:sessionrecall`（插件名:技能名），也可以直接用自然语言让 Codex 使用 SessionRecall。
+
+### 4. 启用与作用域
+
+- 仓库级启用写在 `<repo>\.codex\config.toml`：`[plugins."sessionrecall@sessionrecall"] enabled = true`；用户级启用写在 `~/.codex/config.toml`。
+- 工具只解析 Codex 进程 cwd 所属的已登记项目；`codex -C <dir>` 指定工作区时同样按该线程 cwd 解析（本机用 app-server 两个不同 cwd 的 thread 实测）。工具参数不接受 `projectId`、`cwd`、`sessionId`、`databasePath`。
+- 一个 stdio 连接只允许一次显式 `recall_bind`，之后不能切换任务；换任务请开新 Codex 会话。
+- adapter 连接 ID 是每个连接生成的随机 UUID，host 固定为 `codex-sessionrecall`；它不是真实 Codex conversation ID，也不是 DSH 会话。
+
+### 5. 从 DSH 接续，或从新 Codex 会话恢复
+
+- 共享库里已归档的 DSH 事件可以在 Codex 中 `recall_search` 检索、`recall_read` 按 ID 分页回读；范围严格限定在当前绑定的项目与任务。默认搜索与恢复不会展开教程正文。
+- 新 Codex 会话：`recall_tasks` 查看候选 → 用户明确指定 `taskId` → `recall_bind` → `recall_resume` 读取状态；随后用上一版 `revisionId` 继续 `recall_save`。
+- 交接：`recall_handoff` 只索引“已保存修订 + 已入库证据”，不扫描聊天记录、不读取项目文件、不导出后续对话；返回的 `archivedThroughSeqExclusive` 为 `0`，表示该适配器没有归档新事件。
+- Codex 与 DSH 共享 SQLite 和 schema v2，但绑定按 host 隔离，互不覆盖。
+
+### 6. 教程资源
+
+- 普通 `recall_search`、`recall_resume` 不返回教程正文；只有用户明确要求查阅已保存教程时，才传 `tutorialOnly:true`。
+- 按已知 ID 读取教程需要 `recall_read` 的 `isTutorial:true`；没有明确的用户指令时先询问。
+- 教程仍是普通任务资源：共用首行标记与八个 `##` 节的校验、版本链与作用域，不跨项目扩散。
+
+### 7. 边界与卸载
+
+- Codex 插件不提供注册项目、移库、跨项目或全局检索，也不读取项目外文件与本机完整聊天历史。
+- 技能中的“先问用户”是操作约定，不是 DSH 那种可信用户消息证明；它本身不构成绑定、保存或读取的授权。
+- 卸载：`codex plugin remove sessionrecall@sessionrecall`，需要时再 `codex plugin marketplace remove sessionrecall`。数据目录保留，草稿、资源与证据不会被删除。
+- 若 MCP 启动报 `runtime not found`：确认已执行 `npm run build:codex` 并重新安装插件，检查 `CODEX_HOME`；必要时删除 Codex 插件缓存后重新 `plugin add`。
 
 ## 第一次使用
 
@@ -409,13 +487,16 @@ python -B scripts/memory-viewer.py --db E:\memory-resource\memory.sqlite
 ## 测试
 
 ```powershell
-npm test                       # 构建并运行 Node 测试
+npm test                       # 构建并运行 Node 测试（包含 Codex 插件回归）
+node --test test/codex-plugin.test.mjs  # 只跑 Codex 插件回归；会先构建到临时目录
 ./scripts/test-host.ps1        # 隔离 Headless 三会话接续
 ./scripts/test-host.ps1 -Spill # 验证外置工具结果的分页与重组
 ./scripts/test-desktop.ps1     # 隔离 Desktop 三会话接续
 ```
 
 `npm test` 覆盖接续、任务隔离、资源分层/清单/版本/作废/审计、检索排序与来源过滤、教程模板与显式检索、v1 升级、旧 JSONL 导入、原文分页、失败水位、规则审批和备份恢复。宿主脚本使用离线脚本响应，真实模型和桌面 profile 的权限验收需要单独进行。
+
+`test/codex-plugin.test.mjs` 用独立临时 `SESSIONRECALL_DATA_DIR` 与 `CODEX_HOME` 驱动真实 stdio 入口，覆盖首绑→保存→交接→新进程恢复→检索/翻页→继续、跨项目与跨任务隔离、旧 revision/重复请求、教程普通与显式模式、共享库中已有 DSH 证据的检索/回读/引用边界，以及可移动构建与 bootstrap 的版本/`local` 回退。它不会读取或写入个人 DSH/Codex 数据。需要额外验证真实 Codex CLI 的本地安装与 MCP 发现时，把 `SESSIONRECALL_CODEX_BIN` 设为 `codex` 可执行文件的绝对路径（不是 `.cmd` 包装脚本），再运行 `node --test test/codex-plugin.test.mjs`；该用例只使用隔离 `CODEX_HOME` 与本地 marketplace，不调用模型、不访问网络。
 
 本轮在基线提交上确认的脱敏统计、复现方式和限制记录在内部测试材料中，不随仓库发布。
 

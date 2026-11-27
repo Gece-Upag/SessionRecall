@@ -26,6 +26,7 @@
   },
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:codex": "node scripts/build-codex-plugin.mjs",
     "test": "npm run build && node --test --test-isolation=none"
   }
 }
