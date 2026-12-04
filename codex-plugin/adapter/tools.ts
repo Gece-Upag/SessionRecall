@@ -50,6 +50,8 @@ const draft = {
 
 const tutorialNote = 'Tutorial resources are reference material. Set tutorialOnly:true only when the user explicitly asks for a saved tutorial or a previously saved solution; the current user instruction takes precedence.'
 const tutorialReadNote = 'This evidence is a tutorial resource. Pass isTutorial:true only after the user explicitly asked to read this tutorial; otherwise ask the user first.'
+const draftSavedNextStep = 'HANDOFF CHECK: If the user requested a handoff, list any key tool output, error, or command result still missing from the draft. Save each as a task Resource, wait for its evidenceId, and update the draft references. Call recall_handoff with the latest revisionId only after the checklist is clear.'
+const resourceSavedNextStep = 'EVIDENCE CHECK: Record this evidenceId for the draft. Finish saving any other key evidence before recall_save. If the draft was already saved, update its evidenceIds and save a new revision before handoff.'
 
 /**
  * All state is scoped by the single binding of this stdio connection. The
@@ -154,10 +156,12 @@ export class Tools {
     const value = validateDraft(input.draft)
     const requestId = identifier(input.requestId, 'requestId')
     const key = { binding, operation: 'save' as const, requestId, input: { expected, draft: value } }
-    const previous = this.store.receipt(key)
-    if (previous) return previous
-    for (const id of value.evidenceIds ?? []) this.reference(binding, id)
-    return this.store.save(binding, expected, value, key)
+    const previous = this.store.receipt<ReturnType<MemoryStore['save']>>(key)
+    if (!previous) {
+      for (const id of value.evidenceIds ?? []) this.reference(binding, id)
+    }
+    const saved = previous ?? this.store.save(binding, expected, value, key)
+    return { ...saved, nextStep: draftSavedNextStep }
   }
 
   handoff(input: Record<string, unknown>) {
@@ -266,8 +270,8 @@ export class Tools {
       ? null : requiredText(input.sourceEvidenceId, 'sourceEvidenceId', 1024)
     const requestId = identifier(input.requestId, 'requestId')
     const key = { binding, operation: 'resource-save' as const, requestId, input: { label, body, parent, sourceEvidenceId } }
-    const previous = this.store.receipt(key)
-    if (previous) return previous
+    const previous = this.store.receipt<ReturnType<MemoryStore['saveResource']>>(key)
+    if (previous) return { ...previous, nextStep: resourceSavedNextStep }
     if (parent !== null) {
       const parentEvidence = this.store.evidence(binding, parent)
       if (!parentEvidence || parentEvidence.type !== 'resource' || parentEvidence.scope !== 'task') {
@@ -278,7 +282,8 @@ export class Tools {
       }
     }
     if (sourceEvidenceId !== null) this.reference(binding, sourceEvidenceId)
-    return this.store.saveResource(binding, label, body, { parent, sourceEvidenceId }, key)
+    const saved = this.store.saveResource(binding, label, body, { parent, sourceEvidenceId }, key)
+    return { ...saved, nextStep: resourceSavedNextStep }
   }
 
   /**
@@ -353,7 +358,7 @@ export const definitions = [
   },
   {
     name: 'recall_save',
-    description: 'Save all seven task draft sections with the current revision ID, or null for the first revision. The same requestId and input returns the original receipt; a stale revision conflicts.',
+    description: 'Complete the evidence checklist in the SessionRecall skill before saving. Include the confirmed evidence IDs in draft.evidenceIds. Use the current revision ID, or null for the first revision. An exact retry returns the original receipt. A stale revision conflicts.',
     inputSchema: {
       type: 'object',
       properties: { expectedRevisionId: revision, requestId: text, draft },
@@ -363,7 +368,7 @@ export const definitions = [
   },
   {
     name: 'recall_handoff',
-    description: 'Index the saved revision and its archived evidence for another session to continue. This never scans chat history or files. The same requestId returns the original receipt.',
+    description: 'Use the latest saved revision after completing the SessionRecall handoff checklist. This indexes the saved revision and its evidence references for the next session. An exact retry returns the original receipt.',
     inputSchema: {
       type: 'object',
       properties: { expectedRevisionId: text, evidenceIds: ids, requestId: text },

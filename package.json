@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-recall",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Recover project task state and historical evidence across DeepSeek Harness sessions.",

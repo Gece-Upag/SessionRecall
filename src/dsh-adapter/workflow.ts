@@ -124,7 +124,7 @@ export class Workflow {
     if (input.confirmSelection !== undefined && typeof input.confirmSelection !== 'boolean') {
       throw new Error('confirmSelection must be a boolean')
     }
-    if (input.confirmSelection === true && input.taskId !== undefined) {
+    if (input.confirmSelection !== undefined && input.taskId !== undefined) {
       throw new Error('confirmSelection cannot be combined with taskId')
     }
     const bound = this.store.getBinding(this.hostId, session.id)

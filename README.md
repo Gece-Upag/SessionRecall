@@ -147,6 +147,7 @@ codex plugin list --marketplace sessionrecall
 
 - 共享库里已归档的 DSH 事件可以在 Codex 中 `recall_search` 检索、`recall_read` 按 ID 分页回读；范围严格限定在当前绑定的项目与任务。默认搜索与恢复不会展开教程正文。
 - 新 Codex 会话：`recall_tasks` 查看候选 → 用户明确指定 `taskId` → `recall_bind` → `recall_resume` 读取状态；随后用上一版 `revisionId` 继续 `recall_save`。
+- 保存或交接前，技能要求先列出本轮关键工具输出、报错和命令结果。待入库项先用 `recall_resource_save` 取得 `evidenceId`，再写入七段草稿的 `evidenceIds`。`recall_resource_save` 与 `recall_save` 的 `nextStep` 回执会提示核对；发现遗漏时补存资料并保存新修订，再用最新修订交接。
 - 交接：`recall_handoff` 只索引“已保存修订 + 已入库证据”，不扫描聊天记录、不读取项目文件、不导出后续对话；返回的 `archivedThroughSeqExclusive` 为 `0`，表示该适配器没有归档新事件。
 - Codex 与 DSH 共享 SQLite 和 schema v2，但绑定按 host 隔离，互不覆盖。
 
@@ -191,8 +192,8 @@ recall_resume({})
 
 它只返回候选任务的 ID 和当前版本，不绑定、不读草稿。随后必须由用户选择：
 
-- **原生选择（推荐）**：模型调用 `recall_resume({ "confirmSelection": true })`。候选不超过 6 个时，宿主发出一个固定单选题；用户点选后完成绑定。候选更多或宿主没有用户问答服务时，返回结构化提示，改用下面的文字指令。
-- **文字指令**：用户单独发一行 `继续任务 task-1`（也接受 `resume task task-1`、`confirm task task-1`、`确认任务 task-1`），模型再调用 `recall_resume({ "taskId": "task-1" })`。
+- **原生选择（推荐）**：模型调用 `recall_resume({ "confirmSelection": true })`，省略 `taskId`。候选不超过 6 个时，宿主发出一个固定单选题，用户点选后完成绑定。候选更多或宿主没有用户问答服务时，按提示改用下面的文字指令。
+- **文字指令**：用户单独发一行 `继续任务 task-1`（也接受 `resume task task-1`、`confirm task task-1`、`确认任务 task-1`）。模型随后调用 `recall_resume({ "taskId": "task-1" })`，省略 `confirmSelection`。两种选择参数互斥。
 
 确认只在「本轮仍打开的 turn 中最新一条真实用户消息恰好是完整指令」时成立。只有一个候选、模型自己填的参数、引用指令的散文、历史消息或工具输出都不算确认。用户拒绝选择时，会话保持未绑定，也不会读取任何草稿或证据。
 
@@ -271,7 +272,7 @@ recall_read({ "evidenceId": "event:<base64url-id>" })
 | 工具 | 作用 | 常用调用 |
 | --- | --- | --- |
 | `recall_status` | 检查宿主、存储和已加载 Bundle 是否就绪 | `recall_status({})` |
-| `recall_resume` | 列出候选任务；用户确认后绑定并读取任务状态 | `recall_resume({})`、`recall_resume({ "confirmSelection": true })`、`recall_resume({ "taskId": "task-1", "includeHotSlice": true })` |
+| `recall_resume` | 列出候选任务，或在用户确认后绑定并读取状态。`taskId` 与 `confirmSelection` 互斥 | `recall_resume({})`、`recall_resume({ "confirmSelection": true })`、`recall_resume({ "taskId": "task-1", "includeHotSlice": true })` |
 | `recall_save` | 用七段草稿保存任务状态 | `recall_save({ "expectedRevisionId": null, "draft": { ... }, "requestId": "save-1" })` |
 | `recall_handoff` | 归档源会话，供其他会话接手 | `recall_handoff({ "expectedRevisionId": "<rev>", "evidenceIds": ["event:..."], "requestId": "handoff-1" })` |
 | `recall_search` | 在当前任务证据中按关键词检索；`tutorialOnly:true` 只查教程 | `recall_search({ "query": "token", "sourceType": "tool-result" })`、`recall_search({ "query": "端口占用", "tutorialOnly": true })` |
@@ -415,6 +416,8 @@ SessionRecall 不直接遍历所有会话日志。它只处理：
 - 宿主尚未归档的尾部，通过会话查询接口按任务授权检索，并校验归档摘要。
 
 继承事件必须能对上本任务的已验证归档，否则交接失败。归档之外的数据需要回到原来源核对；附件和宿主从未捕获的内容不在归档范围内。
+
+旧会话只涉及一个任务时，可以在恢复原会话后确认任务、保存草稿，再执行首次交接。当前首次交接会归档宿主可见的连续前缀。混有其他项目内容的旧会话可以从导出文件选取目标片段，用 `resource-add` 存为指定任务的 Resource。`import` 管理命令用于恢复 SessionRecall 自身导出的备份。
 
 ## 在线 SQLite 与备份（JSONL 是明文）
 

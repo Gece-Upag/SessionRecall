@@ -78,8 +78,12 @@ export function apply(ctx: Host): void {
       sqlite: true, observeSession: true, flush: true, persistence: true,
       bundleVersion: bundle.version, entry: loadedEntry, entrySha256, schemaVersion,
     }))
-    register(ctx, 'recall_resume', 'List candidate tasks, or bind this Session and read the selected task state once the user has confirmed the task.',
-      { taskId: text, includeHotSlice: { type: 'boolean' }, confirmSelection: { type: 'boolean' } }, [],
+    register(ctx, 'recall_resume', 'With no task selector, list candidates or resume the bound task. To open the host selection menu, pass confirmSelection: true and omit taskId. To resume by ID, pass taskId and omit confirmSelection. The two parameters are mutually exclusive. First binding requires the user’s confirmation.',
+      {
+        taskId: { ...text, description: 'Task ID. Omit confirmSelection when passing this parameter.' },
+        includeHotSlice: { type: 'boolean' },
+        confirmSelection: { type: 'boolean', description: 'Pass true to ask the user to select a task in the host menu. Omit taskId whenever this parameter is present.' },
+      }, [],
       workflow.resume.bind(workflow))
     register(ctx, 'recall_save', 'Save all seven task draft sections using the current revision ID, or null for the first revision.',
       { taskId: text, expectedRevisionId: revision, draft, requestId: text }, ['expectedRevisionId', 'draft', 'requestId'],
