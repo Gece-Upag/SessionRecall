@@ -57,7 +57,7 @@ try {
     }
     $loaded = Get-Content -LiteralPath $result -Raw -Encoding utf8 | ConvertFrom-Json
     if ($loaded.error) { throw "$($loaded.error)`nResult is in $result" }
-    if ($loaded.tools.Count -ne 9 -or -not $loaded.sqlite -or -not $loaded.observeSession -or
+    if ($loaded.tools.Count -ne 13 -or -not $loaded.sqlite -or -not $loaded.observeSession -or
         $loaded.continuity.done -ne 'Computed 314160' -or $loaded.continuity.source -eq $loaded.continuity.recipient) {
         throw "Desktop integration assertions failed. Result is in $result"
     }

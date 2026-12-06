@@ -3,6 +3,9 @@ import {
   resourceOverview, resourceSummary, validateDraft, type Binding, type Evidence,
 } from '../../src/core/model.js'
 import { isTutorial } from '../../src/core/tutorial.js'
+import { expandLimits, relationLimits, relationTypes } from '../../src/storage/relations.js'
+import { buildGapChecks, selectHotSlice } from '../../src/storage/hot-slice.js'
+import { embedTexts, embeddingConfig } from '../../src/storage/semantic.js'
 import { schemaVersion } from '../../src/storage/schema.js'
 import { MemoryStore } from '../../src/storage/store.js'
 
@@ -99,11 +102,13 @@ export class Tools {
 
   resume(input: Record<string, unknown>) {
     const includeHotSlice = this.booleanOption(input.includeHotSlice, 'includeHotSlice')
+    const includeGapChecks = this.booleanOption(input.includeGapChecks, 'includeGapChecks')
     const binding = this.current()
     // Read the state once so the slice and the reported revision cannot disagree.
     const state = this.store.current(binding)
     const report = this.report(binding, state)
-    return includeHotSlice ? { ...report, hotSlice: this.hotSlice(binding, state) } : report
+    const result = includeHotSlice ? { ...report, hotSlice: this.hotSlice(binding, state) } : report
+    return includeGapChecks ? { ...result, gapChecks: buildGapChecks(this.store, binding, state) } : result
   }
 
   private report(binding: Binding, state = this.store.current(binding)) {
@@ -117,6 +122,10 @@ export class Tools {
       rules: state.rules,
       lastHandoff: state.lastHandoff,
       handoffIsStale: state.handoffIsStale,
+      capabilities: {
+        autoHandoff: false, handoffTrigger: 'manual', manualHandoff: true, semanticSearch: true,
+        parallelTasks: 'manual-metadata-only',
+      },
     }
   }
 
@@ -125,27 +134,16 @@ export class Tools {
    * handoff reference locates a tutorial, and recall_read is required to read it.
    */
   private hotSlice(binding: Binding, state: ReturnType<MemoryStore['current']>) {
-    const refs = [...new Set([...(state.taskDraft?.draft.evidenceIds ?? []), ...(state.lastHandoff?.evidenceIds ?? [])])]
-    const items: { evidenceId: string; type: string; text: string }[] = []
-    let remaining = 2000
-    for (const id of refs) {
-      if (items.length >= 3 || remaining <= 0) break
-      const evidence = this.store.evidence(binding, id)
-      if (!evidence || evidence.derived || evidence.searchable === '') continue
-      if (evidence.completeness === 'preview-only') continue
-      if (evidence.type === 'resource') {
-        if (evidence.state !== 'active') continue
-        if (isTutorial(evidence.event)) continue
-      }
-      const excerpt = Array.from(evidence.searchable.slice(0, remaining)).join('')
-      if (excerpt === '') continue
-      items.push({ evidenceId: id, type: evidence.type, text: excerpt })
-      remaining -= excerpt.length
-    }
+    const selection = selectHotSlice(this.store, binding, state)
     return {
-      items,
-      status: items.length === 0 ? 'empty' : items.length < refs.length ? 'partial' : 'ready',
-      note: 'A tutorial reference is never expanded here. Read a referenced tutorial with recall_read and isTutorial:true when the user asks.',
+      items: selection.items,
+      status: selection.status.state,
+      ...(selection.status.reason === undefined ? {} : { reason: selection.status.reason }),
+      ...(selection.status.action === undefined ? {} : { action: selection.status.action }),
+      ...(selection.status.staleHandoff === undefined ? {} : { staleHandoff: selection.status.staleHandoff }),
+      ...(selection.status.supplemented === undefined ? {} : { supplemented: selection.status.supplemented }),
+      note: 'A tutorial reference is never expanded here. Read a referenced tutorial with recall_read and isTutorial:true when the user asks. '
+        + (selection.status.note ?? ''),
     }
   }
 
@@ -173,20 +171,51 @@ export class Tools {
     // An idempotent retry must reuse its receipt before the current revision is read.
     const previous = this.store.receipt(key)
     if (previous) return previous
-    const state = this.store.current(binding)
-    if (!state.taskDraft || state.taskDraft.revisionId !== expected) {
-      throw new Error('Save the current revision before starting a handoff')
+    this.store.beginHandoffAttempt(binding, requestId, expected, 0)
+    try {
+      const state = this.store.current(binding)
+      if (!state.taskDraft || state.taskDraft.revisionId !== expected) {
+        throw new Error('Save the current revision before starting a handoff')
+      }
+      const refs = [...new Set([...(state.taskDraft.draft.evidenceIds ?? []), ...extra])]
+      if (refs.length > 16) throw new Error('A handoff accepts at most 16 evidence IDs')
+      for (const id of refs) this.reference(binding, id)
+      return this.store.commitHandoff(binding, expected, 0, [], refs, key)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      try {
+        this.store.recordHandoffFailure(binding, requestId, expected, 0, message,
+          !/Revision conflict|advanced beyond|Previously archived event changed/i.test(message))
+      } catch {
+        // Keep the original handoff error.
+      }
+      throw error
     }
-    const refs = [...new Set([...(state.taskDraft.draft.evidenceIds ?? []), ...extra])]
-    if (refs.length > 16) throw new Error('A handoff accepts at most 16 evidence IDs')
-    for (const id of refs) this.reference(binding, id)
-    return this.store.commitHandoff(binding, expected, 0, [], refs, key)
   }
 
-  search(input: Record<string, unknown>) {
+  handoffStatus() {
+    const binding = this.current()
+    return {
+      latest: this.store.latestHandoffAttempt(binding) ?? null,
+      capabilities: {
+        autoHandoff: false, handoffTrigger: 'manual', manualHandoff: true, semanticSearch: true,
+        parallelTasks: 'manual-metadata-only',
+      },
+    }
+  }
+
+  async search(input: Record<string, unknown>) {
     const binding = this.current()
     const query = requiredText(input.query, 'query', 240).trim()
     if (query === '') throw new Error('query must be non-empty text')
+    const mode = input.mode === undefined ? 'keyword' : String(input.mode)
+    if (mode !== 'keyword' && mode !== 'semantic' && mode !== 'hybrid') {
+      throw new Error('mode must be keyword, semantic, or hybrid')
+    }
+    if (mode !== 'keyword' && this.booleanOption(input.tutorialOnly, 'tutorialOnly')) {
+      throw new Error('tutorialOnly is only available in keyword mode')
+    }
+    if (mode !== 'keyword') return this.semanticSearch(binding, query, mode, input)
     const requestedSourceType = input.sourceType as string | undefined
     if (requestedSourceType !== undefined && !sourceTypes.has(requestedSourceType)) {
       throw new Error('sourceType must be resource, tool-result, tool-call, chat-message, or draft')
@@ -233,6 +262,74 @@ export class Tools {
     }
   }
 
+  private async semanticSearch(
+    binding: Binding, query: string, mode: 'semantic' | 'hybrid', input: Record<string, unknown>,
+  ) {
+    const requestedSourceType = input.sourceType as string | undefined
+    if (requestedSourceType !== undefined) eventTypesForSourceType(requestedSourceType)
+    const config = embeddingConfig()
+    const embedded = await embedTexts([query], config)
+    const semantic = this.store.semanticSearch(binding, embedded.vectors[0], config.signature, 20)
+    const semanticResults = semantic.results
+      .filter(hit => requestedSourceType === undefined || sourceTypeOf(hit.type) === requestedSourceType)
+      .map(hit => {
+        const evidence = this.store.evidence(binding, hit.evidenceId)
+        return evidence === undefined ? undefined : {
+          evidenceId: hit.evidenceId, type: hit.type, sourceType: sourceTypeOf(hit.type),
+          completeness: hit.completeness, excerpt: snippet(evidence.searchable, query), score: hit.score,
+        }
+      })
+      .filter(hit => hit !== undefined)
+    if (mode === 'semantic') {
+      return {
+        mode, offset: 0, limit: maxResults, next: null,
+        semantic: { signature: config.signature, dimensions: embedded.dimensions },
+        results: semanticResults.slice(0, maxResults), limited: semanticResults.length > maxResults,
+        note: 'Semantic excerpts only. Use recall_read for the full record; the embedding service received only the query.',
+      }
+    }
+    const keywordRows = this.store.search(binding, query, 20, undefined, requestedSourceType, false)
+    const keywordResults = keywordRows.map(hit => ({
+      evidenceId: hit.id, type: hit.type, sourceType: sourceTypeOf(hit.type),
+      completeness: hit.completeness, excerpt: snippet(hit.searchable, query),
+    }))
+    const scores = new Map<string, { item: (typeof semanticResults)[number]; score: number }>()
+    keywordResults.forEach((hit, index) => {
+      scores.set(hit.evidenceId, { item: hit, score: 1 / (60 + index + 1) })
+    })
+    semanticResults.forEach((hit, index) => {
+      const existing = scores.get(hit.evidenceId)
+      scores.set(hit.evidenceId, {
+        item: existing?.item ?? hit,
+        score: (existing?.score ?? 0) + 1 / (60 + index + 1),
+      })
+    })
+    const fused = [...scores.values()].sort((left, right) => right.score - left.score
+      || (left.item.evidenceId < right.item.evidenceId ? -1 : 1))
+    return {
+      mode, offset: 0, limit: maxResults, next: null,
+      semantic: { signature: config.signature, dimensions: embedded.dimensions },
+      results: fused.slice(0, maxResults).map(entry => ({ ...entry.item, score: entry.score })),
+      limited: fused.length > maxResults || keywordRows.length >= 20 || semanticResults.length >= 20,
+      note: 'Hybrid results use archived keyword matches plus semantic matches (RRF). Use recall_read for the full record.',
+    }
+  }
+
+  async semanticIndex(input: Record<string, unknown>) {
+    const binding = this.current()
+    const ids = evidenceIds(input.evidenceIds)
+    const evidence = ids.map(id => this.store.evidence(binding, id))
+    if (evidence.some(item => item === undefined)) {
+      throw new Error('Semantic indexing accepts archived evidence of the bound task only')
+    }
+    const config = embeddingConfig()
+    const embedded = await embedTexts(evidence.map(item => item!.searchable), config)
+    return {
+      ...this.store.indexSemantic(binding, ids, embedded.vectors, config.signature),
+      model: config.model,
+    }
+  }
+
   read(input: Record<string, unknown>) {
     const binding = this.current()
     const evidence = this.readable(binding, requiredText(input.evidenceId, 'evidenceId', 1024))
@@ -259,6 +356,24 @@ export class Tools {
     const layer = requestedLayer ?? (resource && offset === undefined && view === undefined ? 'L0' : 'L2')
     if (layer === 'L0' || layer === 'L1') return layer === 'L0' ? resourceSummary(evidence) : resourceOverview(evidence)
     return pageEvidence(evidence, offset ?? 0, view, 'L2')
+  }
+
+  expand(input: Record<string, unknown>) {
+    const binding = this.current()
+    return this.store.expand(binding, input.evidenceId as string, {
+      maxDepth: input.maxDepth as number | undefined,
+      limit: input.limit as number | undefined,
+      relationTypes: input.relationTypes as never,
+    })
+  }
+
+  relationPropose(input: Record<string, unknown>) {
+    const binding = this.current()
+    const requestId = identifier(input.requestId, 'requestId')
+    if (!Array.isArray(input.proposals)) throw new Error('proposals must be an array')
+    return this.store.proposeRelations(binding, requestId, input.proposals, {
+      proposer: 'codex-agent', sourceSession: this.session,
+    })
   }
 
   resourceSave(input: Record<string, unknown>) {
@@ -348,10 +463,13 @@ export const definitions = [
   },
   {
     name: 'recall_resume',
-    description: 'Read the bound task state: current draft, last handoff, staleness and project rules. Call recall_bind first.',
+    description: 'Read the bound task state: current draft, last handoff, staleness and project rules. Call recall_bind first. includeHotSlice returns a bounded excerpt of explicit and recent handoff evidence; includeGapChecks returns a read-only, bounded Gaps verification checklist that never reads workspace files.',
     inputSchema: {
       type: 'object',
-      properties: { includeHotSlice: { type: 'boolean' } },
+      properties: {
+        includeHotSlice: { type: 'boolean' },
+        includeGapChecks: { type: 'boolean' },
+      },
       required: [],
       additionalProperties: false,
     },
@@ -368,7 +486,7 @@ export const definitions = [
   },
   {
     name: 'recall_handoff',
-    description: 'Use the latest saved revision after completing the SessionRecall handoff checklist. This indexes the saved revision and its evidence references for the next session. An exact retry returns the original receipt.',
+    description: 'Use the latest saved revision after completing the SessionRecall handoff checklist. This indexes the saved revision and its evidence references for the next session. An exact retry returns the original receipt. Codex supports manual handoff only.',
     inputSchema: {
       type: 'object',
       properties: { expectedRevisionId: text, evidenceIds: ids, requestId: text },
@@ -377,18 +495,34 @@ export const definitions = [
     },
   },
   {
+    name: 'recall_handoff_status',
+    description: 'Read the latest durable handoff attempt (phase, status, cutoff, recoverable error) and this host\'s handoff/trigger capabilities.',
+    inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
+  },
+  {
     name: 'recall_search',
-    description: `Find keyword matches in evidence archived for the bound task. ${tutorialNote} Only bounded excerpts are returned.`,
+    description: `Find keyword matches in evidence archived for the bound task. ${tutorialNote} mode:"semantic" or "hybrid" requires an explicitly configured loopback embedding service; keyword is the default and unchanged. Only bounded excerpts are returned.`,
     inputSchema: {
       type: 'object',
       properties: {
         query: text,
+        mode: { type: 'string', enum: ['keyword', 'semantic', 'hybrid'] },
         sourceType: { type: 'string', enum: ['resource', 'tool-result', 'tool-call', 'chat-message', 'draft'] },
         tutorialOnly: { type: 'boolean' },
         limit: { type: 'integer', minimum: 1, maximum: maxResults },
         offset: { type: 'integer', minimum: 0, maximum: maxOffset },
       },
       required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'recall_semantic_index',
+    description: 'Explicitly embed and index archived evidence of the bound task with the configured loopback embedding service. Nothing is sent automatically; evidence IDs are required and vectors are replaceable derived data.',
+    inputSchema: {
+      type: 'object',
+      properties: { evidenceIds: ids },
+      required: ['evidenceIds'],
       additionalProperties: false,
     },
   },
@@ -415,6 +549,56 @@ export const definitions = [
       type: 'object',
       properties: { label: text, body: text, parent: revision, sourceEvidenceId: text, requestId: text },
       required: ['label', 'body', 'requestId'],
+      additionalProperties: false,
+    },
+  },
+{
+    name: 'recall_expand',
+    description: 'Expand from one validated evidence ID along approved relations of the bound task. The default is one hop; two hops is the maximum. Conflict edges are returned as terminal hints and are never traversed. Every hop reports relation, direction, reason and supporting quotes, and the response is trimmed to 8 KiB by whole candidates.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        evidenceId: text,
+        maxDepth: { type: 'integer', minimum: 1, maximum: expandLimits.maxDepth },
+        limit: { type: 'integer', minimum: 1, maximum: expandLimits.maxLimit },
+        relationTypes: {
+          type: 'array', items: { type: 'string', enum: [...relationTypes] }, maxItems: relationTypes.length,
+        },
+      },
+      required: ['evidenceId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'recall_relation_propose',
+    description: 'Submit relation proposals for operator approval. Proposals stay pending and invisible to recall_expand until the operator approves them in the local CLI; this tool never approves. Endpoints and citations must be valid evidence of the bound task, and every citation needs an exact quote.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        requestId: text,
+        proposals: {
+          type: 'array', maxItems: relationLimits.proposalsPerRequest,
+          items: {
+            type: 'object',
+            properties: {
+              source: text, target: text,
+              type: { type: 'string', enum: [...relationTypes] },
+              reason: text,
+              citations: {
+                type: 'array', maxItems: relationLimits.citationsPerRelation,
+                items: {
+                  type: 'object',
+                  properties: { evidenceId: text, quote: text },
+                  required: ['evidenceId', 'quote'], additionalProperties: false,
+                },
+              },
+            },
+            required: ['source', 'target', 'type', 'reason', 'citations'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['requestId', 'proposals'],
       additionalProperties: false,
     },
   },

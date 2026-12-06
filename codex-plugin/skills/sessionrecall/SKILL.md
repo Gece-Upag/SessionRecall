@@ -1,6 +1,6 @@
 ---
 name: sessionrecall
-description: Continue a saved SessionRecall task across Codex sessions, or explicitly save/read task state and archived evidence. Use when the user asks to resume a previous task, hand work off to a new session, save progress, search archived evidence, or read a saved tutorial. 当用户要求接续之前任务、交接、保存进度、检索历史证据或读取已保存教程时使用。
+description: Continue a saved SessionRecall task across Codex sessions, or explicitly save/read task state and archived evidence, propose relations, or expand approved relations. Use when the user asks to resume a previous task, hand work off to a new session, save progress, search archived evidence, read a saved tutorial, or follow related evidence. 当用户要求接续之前任务、交接、保存进度、检索历史证据、读取已保存教程或沿已批准关系联想时使用。
 ---
 
 # SessionRecall for Codex
@@ -55,6 +55,24 @@ files.
    whose body starts with
    `<!-- sessionrecall:tutorial:v1 -->` and contains the eight required
    `##` sections; versioning must keep the same marker state.
+10. **Relations are proposals, never approvals.** `recall_relation_propose`
+    queues edges for the operator; this connection has no approval tool and must
+    not claim an edge is active. Both endpoints and every citation must be valid
+    evidence of the bound task, and each citation needs an exact quote from the
+    source. Approval happens only in the SessionRecall CLI; before that,
+    `recall_expand` will not return the edge.
+11. **Expansion is a hint, not a read.** `recall_expand` returns IDs, titles,
+    hops, directions, reasons and supporting quotes within 2 hops and 8 KiB.
+    Conflict edges are terminal warnings. Read a candidate with `recall_read`
+    before using its content, and treat `truncated`/`truncationReason` as a
+    signal to narrow the seed, not to assume there is nothing else.
+12. **Gaps are unverified by definition.** Pass `includeGapChecks: true` only
+    when the user wants to work through the saved Gaps. Read candidate IDs with
+    `recall_read`, then inspect the actual current file or workspace and report
+    any difference; never claim a Gaps item is verified from a historical
+    Resource or summary. Hot-slice items are historical excerpts even when they
+    come from the current draft; `source`, `origin.digest` and `historical:true`
+    describe where they came from, not the current workspace.
 
 ## Scope and trust boundary
 
@@ -106,9 +124,15 @@ Complete this gate before `recall_save` and check it again before
    rules.
 4. Work on the task. Read referenced evidence with `recall_read`; search with
    `recall_search`.
-5. For a requested save or handoff, complete the evidence checklist and save
+5. To follow saved connections, call `recall_expand` with one valid evidence ID.
+   Use `maxDepth: 2` only when the one-hop result is insufficient, and treat
+   conflict results as warnings that stop there.
+6. When the user asks to record a connection, submit it with
+   `recall_relation_propose` and tell the user it is pending operator approval.
+   Do not present it as usable until the operator approves it.
+7. For a requested save or handoff, complete the evidence checklist and save
    the seven sections with `recall_save`.
-6. For a requested handoff, recheck the checklist and pass the saved revision
+8. For a requested handoff, recheck the checklist and pass the saved revision
    to `recall_handoff`.
 
 ## Examples
@@ -124,6 +148,12 @@ Chinese:
 - 用户：“查一下之前保存的端口占用教程。” →
   `recall_search({ "query": "端口占用", "tutorialOnly": true })`, then
   `recall_read({ "evidenceId": "resource:...", "isTutorial": true })`.
+- 用户：“看看这条报错和哪次架构决定有关。” →
+  `recall_expand({ "evidenceId": "event:..." })`，按 `refs` 的原文核对后再
+  `recall_read`。
+- 用户：“把这条实现和那份方案记成一组关系。” →
+  `recall_relation_propose({ "requestId": "...", "proposals": [...] })`，并说明
+  需要操作者在 CLI 审批后才会生效。
 
 English:
 
@@ -136,6 +166,11 @@ English:
 - "Look up the port-conflict tutorial we saved." →
   `recall_search({ "query": "port", "tutorialOnly": true })` then
   `recall_read({ "evidenceId": "resource:...", "isTutorial": true })`.
+- "What does this error relate to?" → `recall_expand({ "evidenceId": "event:..." })`,
+  verify the returned `refs`, then `recall_read` the chosen candidate.
+- "Record that this implementation came from that plan." →
+  `recall_relation_propose(...)` and state that the operator must approve it in
+  the SessionRecall CLI before it becomes visible.
 
 If the user's request does not name a task, ask which registered task to bind;
 do not call `recall_bind` with a guess.

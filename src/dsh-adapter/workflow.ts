@@ -4,8 +4,9 @@ import {
   canonical, eventId, eventTypesForSourceType, evidenceIds, identifier, pageEvidence, parseEventId, readableTypes, requiredText,
   resourceOverview, resourceSummary, sha256, validateDraft, type Binding, type Evidence, type EventRecord,
 } from '../core/model.js'
-import { isTutorial } from '../core/tutorial.js'
 import { MemoryStore } from '../storage/store.js'
+import { buildGapChecks, selectHotSlice } from '../storage/hot-slice.js'
+import { embedTexts, embeddingConfig } from '../storage/semantic.js'
 import { eventEvidence, isRecallCall } from './evidence.js'
 import {
   cancelLabel, confirmationQuestionId, confirmationRequired, maxConfirmationOptions, newWorkLabel,
@@ -264,68 +265,21 @@ export class Workflow {
 
   private report(binding: Binding, input: Input) {
     const state = this.store.current(binding)
-    const hotSlice: unknown[] = []
+    let hotSlice: unknown[] = []
     let hotSliceStatus: Record<string, unknown> | undefined
-    let remaining = 2000
     if (input.includeHotSlice === true) {
-      const refs = [...new Set([...(state.taskDraft?.draft.evidenceIds ?? []), ...(state.lastHandoff?.evidenceIds ?? [])])]
-      let unavailable = 0
-      let tutorialSkipped = 0
-      for (const id of refs) {
-        const evidence = this.store.evidence(binding, id)
-        if (!evidence || evidence.derived || evidence.searchable === '') {
-          unavailable++
-          continue
-        }
-        // A tutorial is reference material. A draft or handoff reference only
-        // locates it; the body is never expanded into the resume hot slice.
-        if (evidence.type === 'resource' && isTutorial(evidence.event)) {
-          tutorialSkipped++
-          continue
-        }
-        if (hotSlice.length >= 3 || remaining <= 0) continue
-        const text = Array.from(evidence.searchable.slice(0, remaining * 2)).slice(0, remaining).join('')
-        if (text === '') {
-          unavailable++
-          continue
-        }
-        hotSlice.push({ evidenceId: id, type: evidence.type, completeness: evidence.completeness,
-          text, omitted: Array.from(text).length < Array.from(evidence.searchable).length })
-        remaining -= Array.from(text).length
-      }
-      const skipped = refs.length - hotSlice.length
-      const reason = refs.length === 0
-        ? 'no-evidence-ids'
-        : hotSlice.length === 0
-          ? (unavailable > 0
-              ? 'evidence-unavailable'
-              : tutorialSkipped > 0 ? 'tutorial-reference-only' : 'budget-exhausted')
-          : skipped > 0
-            ? (unavailable > 0
-                ? 'some-evidence-unavailable'
-                : tutorialSkipped > 0 ? 'some-tutorial-reference-only' : 'budget-exhausted')
-            : undefined
-      const action = reason === 'no-evidence-ids'
-        ? 'Save evidenceIds in the draft or pass them to recall_handoff, then retry.'
-        : reason === 'evidence-unavailable'
-          ? 'Run recall_search or check the task binding; the referenced evidence is not archived for this task.'
-          : reason === 'some-evidence-unavailable'
-            ? 'Read the unavailable evidence directly or refresh the handoff archive, then retry.'
-            : reason === 'tutorial-reference-only' || reason === 'some-tutorial-reference-only'
-              ? 'Tutorials are reference material; read the tutorial by evidence ID with recall_read when the user asks.'
-              : reason === 'budget-exhausted'
-                ? 'Read the evidence IDs directly with recall_read; the hot-slice budget is full.'
-                : undefined
-      hotSliceStatus = {
-        requested: true,
-        state: hotSlice.length === 0 ? 'empty' : skipped > 0 ? 'partial' : 'ready',
-        ...reason === undefined ? {} : { reason },
-        included: hotSlice.length,
-        skipped,
-        ...action === undefined ? {} : { action },
-      }
+      const selection = selectHotSlice(this.store, binding, state)
+      hotSlice = selection.items
+      hotSliceStatus = { ...selection.status }
     }
-    return { ...state, hotSlice, ...(hotSliceStatus === undefined ? {} : { hotSliceStatus }) }
+    const gapChecks = input.includeGapChecks === true ? buildGapChecks(this.store, binding, state) : undefined
+    return {
+      ...state,
+      capabilities: this.capabilities(),
+      hotSlice,
+      ...(hotSliceStatus === undefined ? {} : { hotSliceStatus }),
+      ...(gapChecks === undefined ? {} : { gapChecks }),
+    }
   }
 
   async save(input: Input, exec: Execution) {
@@ -340,7 +294,94 @@ export class Workflow {
       if ((await this.findEvidence(binding, id)).derived) throw new Error('Use the source evidence ID rather than a recall result')
     }
     exec.signal?.throwIfAborted()
-    return this.store.save(binding, expected, draft, key)
+    const saved = this.store.save(binding, expected, draft, key)
+    const auto = await this.maybeAutoHandoff(binding, saved.revisionId, exec)
+    return auto === undefined ? saved : { ...saved, autoHandoff: auto }
+  }
+
+  private handoffTriggerPolicy() {
+    const mode = (process.env.SESSIONRECALL_HANDOFF_TRIGGER ?? 'off').trim()
+    if (mode !== 'off' && mode !== 'on-save') {
+      throw new Error('SESSIONRECALL_HANDOFF_TRIGGER must be off or on-save')
+    }
+    const raw = process.env.SESSIONRECALL_HANDOFF_BUDGET_EVENTS
+    const budget = raw === undefined || raw.trim() === '' ? 100 : Number(raw)
+    if (!Number.isSafeInteger(budget) || budget < 1 || budget > 10_000) {
+      throw new Error('SESSIONRECALL_HANDOFF_BUDGET_EVENTS must be an integer between 1 and 10000')
+    }
+    return { mode, budget }
+  }
+
+  private capabilities() {
+    let trigger = 'off'
+    try {
+      trigger = this.handoffTriggerPolicy().mode
+    } catch {
+      trigger = 'invalid'
+    }
+    return {
+      autoHandoff: trigger === 'on-save',
+      handoffTrigger: trigger,
+      manualHandoff: true,
+      semanticSearch: true,
+      parallelTasks: 'manual-metadata-only',
+    }
+  }
+
+  /**
+   * Optional user-enabled DSH trigger. It runs only after a successful save,
+   * only when the saved revision is still current, and only within the event
+   * budget; failures are recorded in handoff state and never fail the save.
+   */
+  private async maybeAutoHandoff(binding: Binding, revisionId: string, exec: Execution) {
+    let policy
+    try {
+      policy = this.handoffTriggerPolicy()
+    } catch (error) {
+      return { status: 'failed' as const, recoverable: true, error: error instanceof Error ? error.message : String(error) }
+    }
+    if (policy.mode === 'off') return undefined
+    const session = exec.agent?.session
+    if (!session) return { status: 'skipped' as const, reason: 'no-session' }
+    if (this.store.task(binding.project, binding.task).current_revision !== revisionId) {
+      return { status: 'skipped' as const, reason: 'revision-moved' }
+    }
+    let pending = 0
+    try {
+      const observation = await this.ctx.sessionQuery.observeSession(session.id, {
+        projectionMode: 'none', signal: exec.signal,
+      })
+      try {
+        pending = observation.cursor + 1 - this.store.watermark(binding.host, session.id)
+      } finally {
+        observation[Symbol.dispose]()
+      }
+    } catch (error) {
+      return { status: 'failed' as const, recoverable: true, error: error instanceof Error ? error.message : String(error) }
+    }
+    if (pending <= 0) return { status: 'skipped' as const, reason: 'no-events' }
+    if (pending > policy.budget) {
+      return { status: 'skipped' as const, reason: 'budget', pendingEvents: pending, budgetEvents: policy.budget }
+    }
+    const requestId = `auto-handoff-${revisionId}`
+    try {
+      const result = await this.handoff({ requestId, expectedRevisionId: revisionId }, exec)
+      return { status: 'completed' as const, handoffId: result.handoffId, pendingEvents: pending }
+    } catch (error) {
+      return {
+        status: 'failed' as const, recoverable: !/Revision conflict|advanced beyond/i.test(String(error)),
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  handoffStatus(_input: Input, exec: Execution) {
+    const { binding } = this.bound(exec)
+    return {
+      latest: this.store.latestHandoffAttempt(binding) ?? null,
+      capabilities: this.capabilities(),
+      note: 'autoHandoff is off by default and only runs for DSH on-save when explicitly enabled; Codex has manual handoff only.',
+    }
   }
 
   async handoff(input: Input, exec: Execution) {
@@ -351,38 +392,52 @@ export class Workflow {
       binding, input: { source: session.id, expected, extra } }
     const previous = this.store.receipt(key)
     if (previous) return previous
-    const current = this.store.current(binding).taskDraft
-    if (!current || current.revisionId !== expected) throw new Error('Save the current revision before starting a handoff')
-    const refs = [...new Set([...(current.draft.evidenceIds ?? []), ...extra])]
-    const observation = await this.ctx.sessionQuery.observeSession(session.id, { projectionMode: 'none', signal: exec.signal })
+    this.store.beginHandoffAttempt(binding, key.requestId, expected)
+    let cut = this.store.watermark(binding.host, session.id)
     try {
-      if (observation.source !== 'live' || observation.header.id !== session.id) throw new Error('Expected a live Session observation')
-      const end = observation.cursor + 1
-      if (!Number.isSafeInteger(end) || end !== observation.events.length
-        || !Number.isSafeInteger(observation.inheritedEventCount) || observation.inheritedEventCount < 0
-        || observation.inheritedEventCount > end) throw new Error('Invalid observation sequence range')
-      if (!await this.ctx.sessions.flush(session)) throw new Error('No durability listener participated; handoff is retryable')
-      const oldEnd = this.store.watermark(binding.host, session.id)
-      const evidence = []
-      const events = observation.events
-      for (const [seq, event] of events.entries()) {
-        if (event.seq !== seq) throw new Error('Observed event sequence is not contiguous')
-        const inherited = seq < observation.inheritedEventCount
-        if (inherited) this.assertInherited(binding, observation.header, event)
-        if (seq < oldEnd) {
-          if (this.store.archiveDigest(binding.host, binding.session, seq) !== sha256(canonical(event))) {
-            throw new Error('Previously archived event changed')
+      const current = this.store.current(binding).taskDraft
+      if (!current || current.revisionId !== expected) throw new Error('Save the current revision before starting a handoff')
+      const refs = [...new Set([...(current.draft.evidenceIds ?? []), ...extra])]
+      const observation = await this.ctx.sessionQuery.observeSession(session.id, { projectionMode: 'none', signal: exec.signal })
+      try {
+        if (observation.source !== 'live' || observation.header.id !== session.id) throw new Error('Expected a live Session observation')
+        const end = observation.cursor + 1
+        if (!Number.isSafeInteger(end) || end !== observation.events.length
+          || !Number.isSafeInteger(observation.inheritedEventCount) || observation.inheritedEventCount < 0
+          || observation.inheritedEventCount > end) throw new Error('Invalid observation sequence range')
+        cut = end
+        if (!await this.ctx.sessions.flush(session)) throw new Error('No durability listener participated; handoff is retryable')
+        const oldEnd = this.store.watermark(binding.host, session.id)
+        const evidence = []
+        const events = observation.events
+        for (const [seq, event] of events.entries()) {
+          if (event.seq !== seq) throw new Error('Observed event sequence is not contiguous')
+          const inherited = seq < observation.inheritedEventCount
+          if (inherited) this.assertInherited(binding, observation.header, event)
+          if (seq < oldEnd) {
+            if (this.store.archiveDigest(binding.host, binding.session, seq) !== sha256(canonical(event))) {
+              throw new Error('Previously archived event changed')
+            }
+            if (!refs.includes(eventId(binding.host, binding.session, seq))) continue
           }
-          if (!refs.includes(eventId(binding.host, binding.session, seq))) continue
+          const derived = isRecallCall(event) || (event.type === 'tool/result'
+            && (event.sourceEventSeqs?.some(source => events[source] !== undefined && isRecallCall(events[source])) ?? false))
+          evidence.push(await eventEvidence(binding, event, inherited, this.spillRoot, derived))
         }
-        const derived = isRecallCall(event) || (event.type === 'tool/result'
-          && (event.sourceEventSeqs?.some(source => events[source] !== undefined && isRecallCall(events[source])) ?? false))
-        evidence.push(await eventEvidence(binding, event, inherited, this.spillRoot, derived))
+        exec.signal?.throwIfAborted()
+        return this.store.commitHandoff(binding, expected, end, evidence, refs, key)
+      } finally {
+        observation[Symbol.dispose]()
       }
-      exec.signal?.throwIfAborted()
-      return this.store.commitHandoff(binding, expected, end, evidence, refs, key)
-    } finally {
-      observation[Symbol.dispose]()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      try {
+        this.store.recordHandoffFailure(binding, key.requestId, expected, cut, message,
+          !/Revision conflict|advanced beyond|Previously archived event changed/i.test(message))
+      } catch {
+        // Failure recording must never hide the original handoff error.
+      }
+      throw error
     }
   }
 
@@ -435,6 +490,17 @@ export class Workflow {
   async search(input: Input, exec: Execution) {
     const { binding, session } = this.bound(exec)
     const query = requiredText(input.query, 'query', 240).trim()
+    const mode = input.mode === undefined ? 'keyword' : String(input.mode)
+    if (mode !== 'keyword' && mode !== 'semantic' && mode !== 'hybrid') {
+      throw new Error('mode must be keyword, semantic, or hybrid')
+    }
+    if (mode !== 'keyword') {
+      if (this.booleanOption(input.tutorialOnly, 'tutorialOnly')) {
+        throw new Error('tutorialOnly is only available in keyword mode')
+      }
+      if (input.sessionId !== undefined) throw new Error('sessionId is only available in keyword mode')
+      return this.semanticSearch(binding, query, mode, input)
+    }
     const sessionId = input.sessionId === undefined ? undefined : requiredText(input.sessionId, 'session ID', 256)
     const requestedSourceType = input.sourceType as string | undefined
     if (requestedSourceType !== undefined && !sourceTypes.has(requestedSourceType)) {
@@ -499,6 +565,90 @@ export class Workflow {
       limited: combined.size > resultLimit || limited,
       unavailableHostSessions: incompleteSessions,
     }
+  }
+
+  private async semanticSearch(
+    binding: Binding, query: string, mode: 'semantic' | 'hybrid', input: Input,
+  ) {
+    const requestedSourceType = input.sourceType as string | undefined
+    if (requestedSourceType !== undefined && !sourceTypes.has(requestedSourceType)) {
+      throw new Error('sourceType must be resource, tool-result, tool-call, chat-message, or draft')
+    }
+    const config = embeddingConfig()
+    const embedded = await embedTexts([query], config)
+    const semantic = this.store.semanticSearch(binding, embedded.vectors[0], config.signature, 20)
+    const semanticResults = semantic.results
+      .filter(hit => requestedSourceType === undefined || sourceTypeOf(hit.type) === requestedSourceType)
+      .map(hit => {
+        const evidence = this.store.evidence(binding, hit.evidenceId)
+        return evidence === undefined ? undefined : {
+          evidenceId: hit.evidenceId, type: hit.type, sourceType: sourceTypeOf(hit.type),
+          completeness: hit.completeness, excerpt: snippet(evidence.searchable, query), score: hit.score,
+        }
+      })
+      .filter(hit => hit !== undefined)
+    if (mode === 'semantic') {
+      return {
+        mode, semantic: { signature: config.signature, dimensions: embedded.dimensions },
+        results: semanticResults.slice(0, resultLimit), limited: semanticResults.length > resultLimit,
+      }
+    }
+    const keywordRows = this.store.search(binding, query, 20, undefined, requestedSourceType, false)
+    const keywordResults = keywordRows.map(hit => ({
+      evidenceId: hit.id, type: hit.type, sourceType: sourceTypeOf(hit.type),
+      completeness: hit.completeness, excerpt: snippet(hit.searchable, query),
+    }))
+    const scores = new Map<string, { item: (typeof semanticResults)[number]; score: number }>()
+    keywordResults.forEach((hit, index) => {
+      scores.set(hit.evidenceId, { item: hit, score: 1 / (60 + index + 1) })
+    })
+    semanticResults.forEach((hit, index) => {
+      const existing = scores.get(hit.evidenceId)
+      scores.set(hit.evidenceId, {
+        item: existing?.item ?? hit,
+        score: (existing?.score ?? 0) + 1 / (60 + index + 1),
+      })
+    })
+    const fused = [...scores.values()].sort((left, right) => right.score - left.score
+      || (left.item.evidenceId < right.item.evidenceId ? -1 : 1))
+    return {
+      mode, semantic: { signature: config.signature, dimensions: embedded.dimensions },
+      results: fused.slice(0, resultLimit).map(entry => ({ ...entry.item, score: entry.score })),
+      limited: fused.length > resultLimit || keywordRows.length >= 20 || semanticResults.length >= 20,
+    }
+  }
+
+  async semanticIndex(input: Input, exec: Execution) {
+    const { binding } = this.bound(exec)
+    const ids = evidenceIds(input.evidenceIds)
+    const evidence = ids.map(id => this.store.evidence(binding, id))
+    if (evidence.some(item => item === undefined)) {
+      throw new Error('Semantic indexing accepts archived evidence of the bound task only')
+    }
+    const config = embeddingConfig()
+    const embedded = await embedTexts(evidence.map(item => item!.searchable), config)
+    return {
+      ...this.store.indexSemantic(binding, ids, embedded.vectors, config.signature),
+      model: config.model,
+    }
+  }
+
+  async expand(input: Input, exec: Execution) {
+    const { binding } = this.bound(exec)
+    return this.store.expand(binding, input.evidenceId as string, {
+      maxDepth: input.maxDepth as number | undefined,
+      limit: input.limit as number | undefined,
+      relationTypes: input.relationTypes as never,
+    })
+  }
+
+  async relationPropose(input: Input, exec: Execution) {
+    const { binding, session } = this.bound(exec)
+    const requestId = identifier(input.requestId, 'request ID')
+    if (!Array.isArray(input.proposals)) throw new Error('proposals must be an array')
+    return this.store.proposeRelations(binding, requestId, input.proposals, {
+      proposer: 'dsh-agent', sourceSession: session.id,
+    })
   }
 
   async read(input: Input, exec: Execution) {

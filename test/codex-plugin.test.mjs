@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { after, before, describe, test } from 'node:test'
 import { createInterface } from 'node:readline'
+import { Workflow } from '../dist/dsh-adapter/workflow.js'
+import { MemoryStore } from '../dist/storage/store.js'
 
 const repository = fileURLToPath(new URL('..', import.meta.url))
 const base = mkdtempSync(join(tmpdir(), 'sessionrecall-codex-'))
@@ -326,8 +328,8 @@ describe('stdio protocol', () => {
 
     const { tools } = await client.request('tools/list', {})
     assert.deepEqual(tools.map(tool => tool.name).sort(), [
-      'recall_bind', 'recall_handoff', 'recall_read', 'recall_resource_save',
-      'recall_resume', 'recall_save', 'recall_search', 'recall_tasks',
+      'recall_bind', 'recall_expand', 'recall_handoff', 'recall_handoff_status', 'recall_read', 'recall_relation_propose',
+      'recall_resource_save', 'recall_resume', 'recall_save', 'recall_search', 'recall_semantic_index', 'recall_tasks',
     ])
     for (const tool of tools) {
       assert.equal(tool.inputSchema.additionalProperties, false)
@@ -393,7 +395,7 @@ describe('workspace scoping and the full handoff flow', () => {
     const bound = await first.call('recall_bind', { taskId: 'task-a' })
     assert.equal(bound.bound, true)
     assert.equal(bound.taskDraft, null)
-    assert.equal(bound.schemaVersion, 2)
+    assert.equal(bound.schemaVersion, 6)
 
     const saved = await first.call('recall_save', { expectedRevisionId: null, requestId: 'save-1', draft: draft() })
     revision1 = saved.revisionId
@@ -490,6 +492,20 @@ describe('workspace scoping and the full handoff flow', () => {
     const resumed = await first.call('recall_resume', { includeHotSlice: true })
     assert.equal(resumed.hotSlice.items.some(item => item.evidenceId === resource.evidenceId), false)
     assert.equal(JSON.stringify(resumed.hotSlice).includes('hot slice visible text only in body'), false)
+  })
+
+  test('resume exposes gap checks and hot-slice provenance only when requested', async () => {
+    const plain = await first.call('recall_resume', {})
+    assert.equal('gapChecks' in plain, false)
+    assert.equal('hotSlice' in plain, false)
+    const gaps = await first.call('recall_resume', { includeGapChecks: true })
+    assert.equal(gaps.gapChecks.requested, true)
+    assert.ok(['ready', 'no-draft', 'no-gaps'].includes(gaps.gapChecks.status))
+    const slice = await first.call('recall_resume', { includeHotSlice: true })
+    for (const item of slice.hotSlice.items) {
+      assert.equal(item.historical, true)
+      assert.match(item.origin.digest, /^[0-9a-f]{64}$/)
+    }
   })
 
   test('read pages through UTF-8 text and starts resources at L0', async () => {
@@ -964,12 +980,252 @@ describe('real Codex CLI install and MCP discovery', {
       const first = await inspectWorkspace(request, workspaces.one)
       assert.equal(first.projectId, 'project-one')
       assert.deepEqual(first.tools, [
-        'recall_bind', 'recall_handoff', 'recall_read', 'recall_resource_save',
-        'recall_resume', 'recall_save', 'recall_search', 'recall_tasks',
+        'recall_bind', 'recall_expand', 'recall_handoff', 'recall_handoff_status', 'recall_read', 'recall_relation_propose',
+        'recall_resource_save', 'recall_resume', 'recall_save', 'recall_search', 'recall_semantic_index', 'recall_tasks',
       ])
       assert.ok(first.skills.some(name => name.includes('sessionrecall')))
       const second = await inspectWorkspace(request, workspaces.two)
       assert.equal(second.projectId, 'project-two')
     })
+  })
+})
+
+describe('cross-host relation acceptance', () => {
+  const dshSession = 'dsh-cross-host-session'
+  let codex
+  let dshStore
+  let dshWorkflow
+  let dshExec
+
+  before(async () => {
+    codex = await connect(workspaces.one, true, 'task-a')
+    dshStore = new MemoryStore(dataDirectory)
+    dshStore.bind({
+      host: 'dsh-acceptance-host', session: dshSession, project: 'project-one', task: 'task-a',
+    })
+    const session = { id: dshSession, header: { id: dshSession, cwd: workspaces.one } }
+    const sessions = new Map([[dshSession, session]])
+    dshWorkflow = new Workflow({
+      sessions: { get: id => sessions.get(id), async flush() { return true } },
+      sessionQuery: { async observeSession() { throw new Error('not observed in this test') } },
+      sessionPersistence: { open() {} },
+    }, dshStore, undefined, 'dsh-acceptance-host')
+    dshExec = { agent: { session } }
+  })
+
+  after(async () => {
+    try { dshStore?.close() } catch { /* already closed */ }
+    await codex?.close()
+  })
+
+  const review = batchId => JSON.parse(admin('relation-review', 'project-one', 'task-a', batchId))
+
+  test('one host proposes, approval makes the edge visible to the other host', async () => {
+    const source = await codex.call('recall_resource_save', {
+      label: '跨宿主方案', body: 'cross host alpha 8642', requestId: 'cross-source',
+    })
+    const target = await codex.call('recall_resource_save', {
+      label: '跨宿主实现', body: 'cross host beta 9753', requestId: 'cross-target',
+    })
+    const proposal = {
+      source: source.evidenceId, target: target.evidenceId, type: 'implements', reason: '跨宿主实现对应方案',
+      citations: [{ evidenceId: source.evidenceId, quote: '8642' }],
+    }
+    const proposed = await codex.call('recall_relation_propose', { requestId: 'cross-1', proposals: [proposal] })
+    assert.match(proposed.batchId, /^batch:/)
+    assert.equal(proposed.relations[0].status, 'pending')
+    assert.equal((await codex.call('recall_expand', { evidenceId: source.evidenceId })).results.length, 0)
+    assert.equal((await dshWorkflow.expand({ evidenceId: source.evidenceId }, dshExec)).results.length, 0)
+
+    const reviewed = review(proposed.batchId)
+    assert.equal(reviewed.target, proposed.batchId)
+    const approved = JSON.parse(admin('relation-approve', 'project-one', 'task-a',
+      reviewed.target, reviewed.reviewDigest))
+    assert.equal(approved.relations[0].status, 'active')
+
+    const fromCodex = await codex.call('recall_expand', { evidenceId: source.evidenceId })
+    assert.equal(fromCodex.results[0].evidenceId, target.evidenceId)
+    assert.deepEqual(fromCodex.results[0].path[0].refs, [{ evidenceId: source.evidenceId, quote: '8642' }])
+    const fromDsh = await dshWorkflow.expand({ evidenceId: source.evidenceId }, dshExec)
+    assert.equal(fromDsh.results[0].evidenceId, target.evidenceId)
+    assert.equal(fromDsh.results[0].path[0].direction, 'forward')
+
+    const read = await dshWorkflow.read({ evidenceId: target.evidenceId, layer: 'L2' }, dshExec)
+    assert.equal(read.text, 'cross host beta 9753')
+
+    // The reverse direction: DSH proposes, the operator approves in the CLI, and
+    // the Codex connection discovers and reads the target.
+    const dshSource = await dshWorkflow.resourceSave({
+      label: 'DSH 方案', body: 'dsh cross alpha 6666', requestId: 'dsh-cross-source',
+    }, dshExec)
+    const dshTarget = await dshWorkflow.resourceSave({
+      label: 'DSH 实现', body: 'dsh cross beta 7777', requestId: 'dsh-cross-target',
+    }, dshExec)
+    const dshProposed = await dshWorkflow.relationPropose({
+      requestId: 'dsh-cross-1',
+      proposals: [{
+        source: dshSource.evidenceId, target: dshTarget.evidenceId, type: 'derived_from',
+        reason: 'DSH 端提案', citations: [{ evidenceId: dshSource.evidenceId, quote: '6666' }],
+      }],
+    }, dshExec)
+    assert.equal(dshProposed.relations[0].status, 'pending')
+    assert.equal((await codex.call('recall_expand', { evidenceId: dshSource.evidenceId })).results.length, 0)
+    const dshReview = review(dshProposed.batchId)
+    JSON.parse(admin('relation-approve', 'project-one', 'task-a', dshReview.target, dshReview.reviewDigest))
+    const codexSees = await codex.call('recall_expand', { evidenceId: dshSource.evidenceId })
+    assert.equal(codexSees.results[0].evidenceId, dshTarget.evidenceId)
+    const codexRead = await codex.call('recall_read', { evidenceId: dshTarget.evidenceId, layer: 'L2' })
+    assert.equal(codexRead.text, 'dsh cross beta 7777')
+  })
+
+  test('retries and repeated approvals are idempotent across hosts', async () => {
+    const source = await codex.call('recall_resource_save', {
+      label: '竞态方案', body: 'race alpha 1111', requestId: 'race-source',
+    })
+    const target = await codex.call('recall_resource_save', {
+      label: '竞态实现', body: 'race beta 2222', requestId: 'race-target',
+    })
+    const proposal = {
+      source: source.evidenceId, target: target.evidenceId, type: 'derived_from', reason: '竞态重试',
+      citations: [{ evidenceId: target.evidenceId, quote: '2222' }],
+    }
+    const first = await codex.call('recall_relation_propose', { requestId: 'race-1', proposals: [proposal] })
+    assert.deepEqual(await codex.call('recall_relation_propose', { requestId: 'race-1', proposals: [proposal] }), first)
+
+    const reviewed = review(first.batchId)
+    const one = JSON.parse(admin('relation-approve', 'project-one', 'task-a',
+      reviewed.target, reviewed.reviewDigest))
+    const two = JSON.parse(admin('relation-approve', 'project-one', 'task-a',
+      reviewed.target, reviewed.reviewDigest))
+    assert.equal(one.relations[0].status, 'active')
+    assert.equal(two.alreadyActive, true)
+
+    const duplicate = await codex.call('recall_relation_propose', {
+      requestId: 'race-2', proposals: [proposal],
+    })
+    assert.equal(duplicate.batchId, null)
+    assert.equal(duplicate.relations[0].duplicate, true)
+    assert.equal(duplicate.relations[0].status, 'active')
+  })
+
+  test('version changes, stale rejections, conflicts and withdrawals stay consistent', async () => {
+    // Versioning an endpoint after review makes the batch unapprovable.
+    const old = await codex.call('recall_resource_save', {
+      label: '旧接口', body: 'version one 2468', requestId: 'ver-1',
+    })
+    const side = await codex.call('recall_resource_save', {
+      label: '旁证', body: 'version side 1357', requestId: 'ver-side',
+    })
+    const versioned = await codex.call('recall_relation_propose', {
+      requestId: 'ver-rel',
+      proposals: [{
+        source: old.evidenceId, target: side.evidenceId, type: 'related_to', reason: '版本前',
+        citations: [{ evidenceId: old.evidenceId, quote: '2468' }],
+      }],
+    })
+    const versionedReview = review(versioned.batchId)
+    await codex.call('recall_resource_save', {
+      label: '新接口', body: 'version two 2468', requestId: 'ver-2', parent: old.evidenceId,
+    })
+    const failed = spawnSync(process.execPath, [
+      adminEntry, 'relation-approve', 'project-one', 'task-a',
+      versionedReview.target, versionedReview.reviewDigest,
+    ], { env: { ...childEnvironment }, encoding: 'utf8' })
+    assert.notEqual(failed.status, 0)
+    assert.match(failed.stderr, /superseded/)
+    const rejected = JSON.parse(admin('relation-reject', 'project-one', 'task-a',
+      versionedReview.target, versionedReview.reviewDigest, '版本已更替'))
+    assert.equal(rejected.relations[0].status, 'rejected')
+
+    // Conflict edges are visible but terminal: the node behind one is not entered.
+    const a = await codex.call('recall_resource_save', {
+      label: '冲突A', body: 'conflict alpha 11', requestId: 'cf-a',
+    })
+    const b = await codex.call('recall_resource_save', {
+      label: '冲突B', body: 'conflict beta 22', requestId: 'cf-b',
+    })
+    const c = await codex.call('recall_resource_save', {
+      label: '冲突C', body: 'conflict gamma 33', requestId: 'cf-c',
+    })
+    const conflicts = await codex.call('recall_relation_propose', {
+      requestId: 'cf-1',
+      proposals: [
+        {
+          source: a.evidenceId, target: b.evidenceId, type: 'contradicts', reason: '互相矛盾',
+          citations: [
+            { evidenceId: a.evidenceId, quote: 'alpha 11' },
+            { evidenceId: b.evidenceId, quote: 'beta 22' },
+          ],
+        },
+        {
+          source: b.evidenceId, target: c.evidenceId, type: 'related_to', reason: '冲突终点不继续',
+          citations: [{ evidenceId: b.evidenceId, quote: 'beta 22' }],
+        },
+      ],
+    })
+    const conflictReview = review(conflicts.batchId)
+    JSON.parse(admin('relation-approve', 'project-one', 'task-a',
+      conflictReview.target, conflictReview.reviewDigest))
+    const expanded = await codex.call('recall_expand', { evidenceId: a.evidenceId, maxDepth: 2 })
+    const byId = new Map(expanded.results.map(item => [item.evidenceId, item]))
+    assert.equal(byId.get(b.evidenceId).conflict, true)
+    assert.equal(byId.has(c.evidenceId), false)
+
+    // Withdrawing an endpoint removes the edge from expansion on both hosts.
+    const withdrawSource = await codex.call('recall_resource_save', {
+      label: '撤回源', body: 'withdraw alpha 4444', requestId: 'wd-source',
+    })
+    const withdrawTarget = await codex.call('recall_resource_save', {
+      label: '撤回目标', body: 'withdraw beta 5555', requestId: 'wd-target',
+    })
+    const live = await codex.call('recall_relation_propose', {
+      requestId: 'wd-1',
+      proposals: [{
+        source: withdrawSource.evidenceId, target: withdrawTarget.evidenceId, type: 'implements',
+        reason: '撤回前', citations: [{ evidenceId: withdrawSource.evidenceId, quote: '4444' }],
+      }],
+    })
+    const liveReview = review(live.batchId)
+    JSON.parse(admin('relation-approve', 'project-one', 'task-a', liveReview.target, liveReview.reviewDigest))
+    assert.equal((await codex.call('recall_expand', { evidenceId: withdrawSource.evidenceId })).results.length, 1)
+    admin('resource-withdraw', 'project-one', 'task-a', withdrawTarget.evidenceId)
+    assert.equal((await codex.call('recall_expand', { evidenceId: withdrawSource.evidenceId })).results.length, 0)
+    assert.equal((await dshWorkflow.expand({ evidenceId: withdrawSource.evidenceId }, dshExec)).results.length, 0)
+  })
+
+  test('cross-task and tutorial evidence cannot enter relations or expansion', async () => {
+    const foreign = await connect(workspaces.one, true, 'task-b')
+    try {
+      const other = await foreign.call('recall_resource_save', {
+        label: '别任务资料', body: 'foreign task 4242', requestId: 'xg-foreign',
+      })
+      const own = await codex.call('recall_resource_save', {
+        label: '本任务资料', body: 'own task 4343', requestId: 'xg-own',
+      })
+      await assert.rejects(codex.call('recall_relation_propose', {
+        requestId: 'xg-1',
+        proposals: [{
+          source: other.evidenceId, target: own.evidenceId, type: 'related_to', reason: '跨任务',
+          citations: [{ evidenceId: other.evidenceId, quote: '4242' }],
+        }],
+      }), /unavailable/)
+      await assert.rejects(codex.call('recall_expand', { evidenceId: other.evidenceId }), /unavailable/)
+      await assert.rejects(dshWorkflow.expand({ evidenceId: other.evidenceId }, dshExec), /unavailable/)
+    } finally {
+      await foreign.close()
+    }
+    const tutorial = await codex.call('recall_resource_save', {
+      label: '关系教程', body: tutorialBody, requestId: 'xg-tutorial',
+    })
+    const own = await codex.call('recall_resource_save', {
+      label: '教程旁证', body: 'tutorial side 4545', requestId: 'xg-side',
+    })
+    await assert.rejects(codex.call('recall_relation_propose', {
+      requestId: 'xg-2',
+      proposals: [{
+        source: tutorial.evidenceId, target: own.evidenceId, type: 'related_to', reason: '教程不可作端点',
+        citations: [{ evidenceId: own.evidenceId, quote: '4545' }],
+      }],
+    }), /tutorial/)
   })
 })

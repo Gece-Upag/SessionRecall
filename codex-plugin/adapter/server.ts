@@ -77,7 +77,7 @@ function object(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
-function dispatch(tool: Tools | undefined, name: string, args: Record<string, unknown>): Record<string, unknown> {
+async function dispatch(tool: Tools | undefined, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
   if (tool === undefined) {
     throw new Error(
       `SessionRecall cannot serve this Codex workspace (${workspace}): ${toolsError ?? storeError ?? 'unknown error'}. ` +
@@ -89,14 +89,18 @@ function dispatch(tool: Tools | undefined, name: string, args: Record<string, un
     case 'recall_resume': return tool.resume(args)
     case 'recall_save': return tool.save(args)
     case 'recall_handoff': return tool.handoff(args)
+    case 'recall_handoff_status': return tool.handoffStatus()
     case 'recall_search': return tool.search(args)
+    case 'recall_semantic_index': return tool.semanticIndex(args)
     case 'recall_read': return tool.read(args)
+    case 'recall_expand': return tool.expand(args)
+    case 'recall_relation_propose': return tool.relationPropose(args)
     case 'recall_resource_save': return tool.resourceSave(args)
     default: throw new Error(`Unknown SessionRecall tool: ${name}`)
   }
 }
 
-function callTool(id: string | number | null, params: unknown): void {
+async function callTool(id: string | number | null, params: unknown): Promise<void> {
   const input = object(params)
   if (input === undefined || typeof input.name !== 'string') {
     failure(id, -32602, 'tools/call requires a tool name')
@@ -126,7 +130,8 @@ function callTool(id: string | number | null, params: unknown): void {
     }
   }
   try {
-    write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(dispatch(openTools(), input.name, args)) }] } })
+    const value = await dispatch(openTools(), input.name, args)
+    write({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(value) }] } })
   } catch (error) {
     toolFailure(id, error)
   }
@@ -175,7 +180,7 @@ function handle(message: Request): void {
     return
   }
   if (method === 'tools/call') {
-    callTool(id ?? null, message.params)
+    void callTool(id ?? null, message.params)
     return
   }
   if (id !== undefined) failure(id ?? null, -32601, `Method not found: ${method}`)

@@ -15,6 +15,7 @@ import {
 } from '../dist/dsh-adapter/task-confirmation.js'
 import { Workflow } from '../dist/dsh-adapter/workflow.js'
 import { exportBackup, importBackup } from '../dist/storage/backup.js'
+import { buildGapChecks } from '../dist/storage/hot-slice.js'
 import { schemaV1 } from '../dist/storage/schema.js'
 import { MemoryStore } from '../dist/storage/store.js'
 
@@ -384,7 +385,7 @@ test('v1 database upgrades in place preserving resources, drafts and handoff ref
   }
   const store = new MemoryStore(directory)
   try {
-    assert.equal(store.one('PRAGMA user_version').user_version, 2)
+    assert.equal(store.one('PRAGMA user_version').user_version, 6)
     const binding = { host: 'testhost', session: 'A', project: 'p', task: 'v1' }
     const evidence = store.evidence(binding, 'resource:legacy')
     assert.equal(evidence.event, '旧正文')
@@ -406,7 +407,7 @@ test('v1 database upgrades in place preserving resources, drafts and handoff ref
   }
 })
 
-test('v1 JSONL backup imports into v2 without changing resource identity', async t => {
+test('v1 JSONL backup imports into the current schema without changing resource identity', async t => {
   const { root, store, workflow, create } = harness(t)
   const session = create('A')
   await workflow.resume({ taskId: 'v1' }, session)
@@ -433,7 +434,7 @@ test('v1 JSONL backup imports into v2 without changing resource identity', async
     assert.equal(evidence.event, '旧备份正文')
     assert.equal(evidence.writer, 'unknown')
     assert.equal(evidence.legacy, true)
-    assert.equal(restored.one('PRAGMA user_version').user_version, 2)
+    assert.equal(restored.one('PRAGMA user_version').user_version, 6)
   } finally {
     restored.close()
   }
@@ -598,13 +599,18 @@ test('recall_status reports the loaded entry, entry digest and schema version', 
     const value = JSON.parse(await status.execute({}, {}))
     const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
     assert.equal(value.bundleVersion, manifest.version)
-    assert.equal(value.schemaVersion, 2)
+    assert.equal(value.schemaVersion, 6)
     assert.ok(value.entry.replaceAll('\\', '/').endsWith('dist/dsh-adapter/index.js'))
     assert.match(value.entrySha256, /^[0-9a-f]{64}$/)
-    assert.equal(tools.filter(tool => tool.name.startsWith('recall_')).length, 9)
+    assert.equal(tools.filter(tool => tool.name.startsWith('recall_')).length, 13)
     const resume = tools.find(tool => tool.name === 'recall_resume')
-    assert.deepEqual(Object.keys(resume.parameters.properties).sort(), ['confirmSelection', 'includeHotSlice', 'taskId'])
-    assert.match(resume.description, /confirmed/i)
+    assert.deepEqual(Object.keys(resume.parameters.properties).sort(), ['confirmSelection', 'includeGapChecks', 'includeHotSlice', 'taskId'])
+    assert.match(resume.description, /confirm/i)
+    const expand = tools.find(tool => tool.name === 'recall_expand')
+    assert.deepEqual(Object.keys(expand.parameters.properties).sort(), ['evidenceId', 'limit', 'maxDepth', 'relationTypes'])
+    assert.deepEqual(expand.parameters.required, ['evidenceId'])
+    const relationPropose = tools.find(tool => tool.name === 'recall_relation_propose')
+    assert.deepEqual(relationPropose.parameters.required, ['requestId', 'proposals'])
   } finally {
     for (const cleanup of cleanups) cleanup()
     if (previous === undefined) delete process.env.SESSIONRECALL_DATA_DIR
@@ -1318,4 +1324,185 @@ test('operator CLI accepts a marked tutorial and rejects a broken template', asy
   assert.notEqual(rejected.status, 0)
   assert.match(rejected.stderr, /Tutorial/)
   rmSync(root, { recursive: true, force: true })
+})
+
+test('recall_expand and recall_relation_propose follow the bound task and shared approval', async t => {
+  const { workflow, store, create } = harness(t)
+  const a = create('A')
+  await workflow.resume({ taskId: 'v1' }, a)
+  const source = await workflow.resourceSave({ label: '方案', body: 'alpha 314159', requestId: 'rel-source' }, a)
+  const target = await workflow.resourceSave({ label: '实现', body: 'beta 271828', requestId: 'rel-target' }, a)
+  const proposals = [{
+    source: source.evidenceId, target: target.evidenceId, type: 'implements', reason: '实现对应方案',
+    citations: [{ evidenceId: source.evidenceId, quote: '314159' }],
+  }]
+  const proposed = await workflow.relationPropose({ requestId: 'rel-1', proposals }, a)
+  assert.equal(proposed.relations[0].status, 'pending')
+  assert.equal((await workflow.expand({ evidenceId: source.evidenceId }, a)).results.length, 0)
+
+  // Approval stays in the CLI; this test supplies the same shared-store call.
+  const scope = { project: 'p', task: 'v1' }
+  const reviewed = store.reviewRelations(scope, { batchId: proposed.batchId })
+  store.approveRelations(scope, { batchId: proposed.batchId },
+    { approver: 'operator', reviewDigest: reviewed.reviewDigest })
+  const expanded = await workflow.expand({ evidenceId: source.evidenceId }, a)
+  assert.equal(expanded.results[0].evidenceId, target.evidenceId)
+  assert.equal(expanded.results[0].path[0].direction, 'forward')
+  assert.deepEqual(expanded.results[0].path[0].refs,
+    [{ evidenceId: source.evidenceId, quote: '314159' }])
+  assert.deepEqual(await workflow.relationPropose({ requestId: 'rel-1', proposals }, a), proposed)
+
+  const b = create('B', 'unrelated')
+  await workflow.resume({ taskId: 'unrelated' }, b)
+  await assert.rejects(workflow.expand({ evidenceId: source.evidenceId }, b), /unavailable/)
+  await assert.rejects(workflow.relationPropose({ requestId: 'rel-2', proposals: [{
+    source: source.evidenceId, target: target.evidenceId, type: 'related_to', reason: '越权',
+    citations: [{ evidenceId: source.evidenceId, quote: '314159' }],
+  }] }, b), /unavailable/)
+})
+
+test('hot slice prioritizes draft refs, marks history and supplements from the last handoff', async t => {
+  const { workflow, store, create, append } = harness(t)
+  const a = create('A')
+  await workflow.resume({ taskId: 'v1' }, a)
+  const draftRef = store.addResource('p', 'v1', 'draft focus', 'draft focus 1111')
+  const handoffRef = store.addResource('p', 'v1', 'handoff important', 'handoff important 2222')
+  append('A', 'archived tool error EADDRINUSE 3333')
+  const saved = await workflow.save({
+    requestId: 'hot-order', expectedRevisionId: null,
+    draft: { ...draft, next: 'handoff important', evidenceIds: [draftRef.evidenceId] },
+  }, a)
+  await workflow.handoff({
+    requestId: 'hot-order-handoff', expectedRevisionId: saved.revisionId,
+    evidenceIds: [handoffRef.evidenceId],
+  }, a)
+
+  const resumed = await workflow.resume({ taskId: 'v1', includeHotSlice: true }, a)
+  assert.equal(resumed.hotSlice.length, 3)
+  assert.equal(resumed.hotSlice[0].evidenceId, draftRef.evidenceId)
+  assert.equal(resumed.hotSlice[0].source, 'draft')
+  assert.equal(resumed.hotSlice[1].evidenceId, handoffRef.evidenceId)
+  assert.equal(resumed.hotSlice[1].source, 'handoff')
+  assert.equal(resumed.hotSlice[2].source, 'archive')
+  assert.equal(resumed.hotSliceStatus.supplemented, 1)
+  assert.match(resumed.hotSliceStatus.note, /historical/i)
+  for (const item of resumed.hotSlice) {
+    assert.equal(item.historical, true)
+    assert.match(item.origin.digest, /^[0-9a-f]{64}$/)
+  }
+
+  await workflow.save({
+    requestId: 'hot-order-stale', expectedRevisionId: saved.revisionId,
+    draft: { ...draft, next: 'handoff important', evidenceIds: [draftRef.evidenceId] },
+  }, a)
+  const stale = await workflow.resume({ taskId: 'v1', includeHotSlice: true }, a)
+  assert.equal(stale.hotSliceStatus.staleHandoff, true)
+  assert.match(stale.hotSliceStatus.note, /newer than the last handoff/)
+})
+
+test('hot slice supplements from the last handoff when the draft has no evidence IDs', async t => {
+  const { workflow, create, append } = harness(t)
+  const a = create('A')
+  await workflow.resume({ taskId: 'v1' }, a)
+  const quiet = await workflow.resume({ taskId: 'v1' }, a)
+  assert.equal('gapChecks' in quiet, false)
+  const noDraft = await workflow.resume({ taskId: 'v1', includeGapChecks: true }, a)
+  assert.equal(noDraft.gapChecks.status, 'no-draft')
+  append('A', 'archived failure ENOENT 5555')
+  const saved = await workflow.save({
+    requestId: 'hot-empty-ids', expectedRevisionId: null, draft: { ...draft, evidenceIds: [] },
+  }, a)
+  await workflow.handoff({ requestId: 'hot-empty-handoff', expectedRevisionId: saved.revisionId }, a)
+  const resumed = await workflow.resume({ taskId: 'v1', includeHotSlice: true }, a)
+  assert.equal(resumed.hotSlice.length, 1)
+  assert.equal(resumed.hotSlice[0].source, 'archive')
+  assert.equal(resumed.hotSliceStatus.reason, 'no-evidence-ids')
+  assert.equal(resumed.hotSliceStatus.state, 'partial')
+  assert.equal(resumed.hotSliceStatus.supplemented, 1)
+  assert.match(resumed.hotSliceStatus.note, /not current workspace/i)
+})
+
+test('Gaps checks exclude the current revision and leave current files unverified', async t => {
+  const { workflow, store, create, project } = harness(t)
+  const a = create('A')
+  await workflow.resume({ taskId: 'v1' }, a)
+  writeFileSync(join(project, 'current.txt'), 'current version 9876')
+  const historical = store.addResource('p', 'v1', '历史记录', 'historical version 1234 for current.txt')
+  const saved = await workflow.save({
+    requestId: 'gap-file', expectedRevisionId: null,
+    draft: {
+      ...draft,
+      gaps: 'Check current.txt compare historical notes with the current file\nInvestigate token-zzz-unknown',
+      evidenceIds: [historical.evidenceId],
+    },
+  }, a)
+  const resumed = await workflow.resume({ taskId: 'v1', includeGapChecks: true }, a)
+  assert.equal(resumed.gapChecks.status, 'ready')
+  assert.equal(resumed.gapChecks.items.length, 2)
+  const first = resumed.gapChecks.items[0]
+  assert.equal(first.status, 'evidence')
+  assert.equal(first.requiresCurrentWorkspace, true)
+  assert.equal(first.candidates[0].evidenceId, historical.evidenceId)
+  assert.deepEqual(first.candidates[0].read.arguments,
+    { evidenceId: historical.evidenceId, layer: 'L2' })
+  assert.match(first.action, /current workspace|actual current/i)
+  assert.equal(resumed.gapChecks.items[1].status, 'no-hit')
+  assert.match(resumed.gapChecks.items[1].action, /current workspace/i)
+  assert.equal(JSON.stringify(resumed.gapChecks.items).includes('revision:' + saved.revisionId), false)
+
+  const history = await workflow.read({ evidenceId: historical.evidenceId, layer: 'L2' }, a)
+  const current = readFileSync(join(project, 'current.txt'), 'utf8')
+  assert.equal(history.text, 'historical version 1234 for current.txt')
+  assert.equal(current, 'current version 9876')
+  assert.notEqual(history.text, current)
+  assert.doesNotMatch(JSON.stringify(resumed.gapChecks), /verified/i)
+})
+
+test('hot slice keeps a bounded Unicode budget', async t => {
+  const { workflow, store, create } = harness(t)
+  const a = create('A')
+  await workflow.resume({ taskId: 'v1' }, a)
+  const body = '🐋'.repeat(2500)
+  const resource = store.addResource('p', 'v1', 'emoji', body)
+  await workflow.save({
+    requestId: 'hot-unicode', expectedRevisionId: null,
+    draft: { ...draft, evidenceIds: [resource.evidenceId] },
+  }, a)
+  const resumed = await workflow.resume({ taskId: 'v1', includeHotSlice: true }, a)
+  const item = resumed.hotSlice[0]
+  assert.equal(Array.from(item.text).length, 2000)
+  assert.ok(item.text.endsWith('🐋'))
+  assert.equal(item.omitted, true)
+  assert.equal(item.totalBytes, Buffer.byteLength('emoji\n' + body))
+  assert.equal(item.textBytes, Buffer.byteLength(item.text))
+})
+
+test('Gaps candidates keep an external original view', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'sessionrecall-gap-original-'))
+  const project = join(root, 'project')
+  const data = join(root, 'memory')
+  mkdirSync(project)
+  mkdirSync(data)
+  const store = new MemoryStore(data)
+  t.after(() => {
+    store.close()
+    rmSync(realpathSync(root), { recursive: true, force: true })
+  })
+  store.registerProject('p', project)
+  store.addTask('p', 'v1')
+  const binding = store.bind({ host: 'h', session: 's', project: 'p', task: 'v1' })
+  const body = 'preview token 1357'
+  const id = eventId('h', 's', 0)
+  store.run(`INSERT INTO events(id,host,session,seq,type,observed_at,inherited,body,digest,original,completeness,searchable)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id, 'h', 's', 0, 'tool/result', '2026-01-01T00:00:00.000Z', 0,
+  body, sha256(body), 'external original 2468', 'external-original', body)
+  store.run('INSERT INTO event_text(id,body) VALUES(?,?)', id, body)
+  store.save(binding, null, { ...draft, gaps: 'verify preview token', evidenceIds: [] }, {
+    binding, operation: 'save', requestId: 'gap-original', input: { expected: null, draft },
+  })
+  const checks = buildGapChecks(store, binding, store.current(binding))
+  const candidates = checks.items[0].candidates
+  assert.equal(candidates[0].evidenceId, id)
+  assert.equal(candidates[0].read.arguments.view, 'original')
+  assert.match(candidates[0].readCommand, /view/)
 })

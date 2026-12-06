@@ -82,14 +82,14 @@ recall_status({})
 - `bundleVersion`：当前包版本；
 - `entry`：实际加载的 `dist/dsh-adapter/index.js` 绝对路径；
 - `entrySha256`：入口文件的 SHA-256；
-- `schemaVersion`：实际运行的 schema 版本（当前为 `2`）；
+- `schemaVersion`：实际运行的 schema 版本（当前为 `6`）；
 - `sqlite`、`observeSession`、`flush`、`persistence`：宿主能力是否就绪。
 
 `entrySha256` 只覆盖入口文件本身。只改子模块且入口字节未变时摘要不会变化，因此它不能单独证明整包一致；需要整包校验时请对完整安装目录另行生成摘要。重启后再次核对，才能确认 Desktop 加载的是新构建。
 
 ## 在 Codex 中使用（本地插件）
 
-仓库同时提供独立的 Codex MCP 入口：不依赖 DSH，不复制业务数据库，也不改动 DSH 的会话与工作流。插件与 DSH Bundle 共用同一个 `SESSIONRECALL_DATA_DIR`（默认 `%USERPROFILE%\.sessionrecall`）和 schema v2；已在共享库里归档的 DSH 证据可以在 Codex 中检索和回读。
+仓库同时提供独立的 Codex MCP 入口：不依赖 DSH，不复制业务数据库，也不改动 DSH 的会话与工作流。插件与 DSH Bundle 共用同一个 `SESSIONRECALL_DATA_DIR`（默认 `%USERPROFILE%\.sessionrecall`）和 schema v6；已在共享库里归档的 DSH 证据可以在 Codex 中检索和回读。
 
 ### 1. 构建可移动的本地 marketplace
 
@@ -134,7 +134,7 @@ codex plugin list --marketplace sessionrecall
 - marketplace 名固定为 `sessionrecall`，插件名也是 `sessionrecall`；安装缓存位于 Codex home 的 `plugins\cache\sessionrecall\sessionrecall\<版本>`。
 - 插件使用兼容清单 `.codex-plugin\plugin.json` + `.mcp.json`，由 Codex 以**线程工作区**为 cwd 启动 `node` 入口。入口脚本从 `CODEX_HOME`（未设置时回退 `%USERPROFILE%\.codex`）定位已安装运行时，同时接受 manifest 版本目录与 `local` 目录，不写死任何本机路径。
 - 若移动了构建目录或更换 `CODEX_HOME`，重新执行 `marketplace add` / `plugin add`，然后重启 Codex。
-- 在新会话确认 MCP 与技能可见：工具应列出 `recall_tasks`、`recall_bind`、`recall_resume`、`recall_save`、`recall_handoff`、`recall_search`、`recall_read`、`recall_resource_save`；技能在 Codex 中显示为 `sessionrecall:sessionrecall`（插件名:技能名），也可以直接用自然语言让 Codex 使用 SessionRecall。
+- 在新会话确认 MCP 与技能可见：工具应列出 `recall_tasks`、`recall_bind`、`recall_resume`、`recall_save`、`recall_handoff`、`recall_search`、`recall_read`、`recall_expand`、`recall_relation_propose`、`recall_resource_save`；技能在 Codex 中显示为 `sessionrecall:sessionrecall`（插件名:技能名），也可以直接用自然语言让 Codex 使用 SessionRecall。
 
 ### 4. 启用与作用域
 
@@ -149,7 +149,7 @@ codex plugin list --marketplace sessionrecall
 - 新 Codex 会话：`recall_tasks` 查看候选 → 用户明确指定 `taskId` → `recall_bind` → `recall_resume` 读取状态；随后用上一版 `revisionId` 继续 `recall_save`。
 - 保存或交接前，技能要求先列出本轮关键工具输出、报错和命令结果。待入库项先用 `recall_resource_save` 取得 `evidenceId`，再写入七段草稿的 `evidenceIds`。`recall_resource_save` 与 `recall_save` 的 `nextStep` 回执会提示核对；发现遗漏时补存资料并保存新修订，再用最新修订交接。
 - 交接：`recall_handoff` 只索引“已保存修订 + 已入库证据”，不扫描聊天记录、不读取项目文件、不导出后续对话；返回的 `archivedThroughSeqExclusive` 为 `0`，表示该适配器没有归档新事件。
-- Codex 与 DSH 共享 SQLite 和 schema v2，但绑定按 host 隔离，互不覆盖。
+- Codex 与 DSH 共享 SQLite 和 schema v6，但绑定按 host 隔离，互不覆盖。
 
 ### 6. 教程资源
 
@@ -230,6 +230,32 @@ recall_handoff({
 
 交接前必须先保存当前版本。它会把源会话已持久化的事件归档，返回 `archivedThroughSeqExclusive` 作为归档排他上界：上界之后的收据和事件仍由宿主继续记录，可在后续检查点补齐。宿主没有持久化监听器参与时，交接返回可重试错误，不会推进水位。
 
+交接状态与触发：
+
+- schema v5 的 `handoff_attempts` 持久记录每次交接的 request ID、期望/实际修订、阶段（started/completed/failed）、切点、是否可恢复和错误；失败不会覆盖已完成的收据，水位与收据仍在同一事务内提交。
+- DSH 支持默认关闭的 `on-save` 触发：`SESSIONRECALL_HANDOFF_TRIGGER=on-save` 时，仅在保存成功、当前修订仍匹配、且未归档事件数不超过 `SESSIONRECALL_HANDOFF_BUDGET_EVENTS`（默认 100）时尝试自动交接；失败只写入交接状态，不影响保存结果。默认 `off`。
+- Codex 宿主只有手动交接，不提供自动触发；两端可通过 `recall_handoff_status` 查看最近一次尝试与本机能力，CLI 可用 `handoff-status <project> <task>` 查看。
+
+### 3.1 并行任务分派（操作员显式）
+
+```powershell
+node .\dist\admin.js dispatch-create demo-project dispatch-1 .\dispatch.json
+node .\dist\admin.js dispatch-list demo-project - all
+node .\dist\admin.js dispatch-update demo-project 'dispatch:<uuid>' queued running "started"
+node .\dist\admin.js dispatch-update demo-project 'dispatch:<uuid>' running failed - "model unavailable"
+node .\dist\admin.js dispatch-model demo-project 'dispatch:<uuid>' other-model reviewer
+node .\dist\admin.js dispatch-fallback demo-project 'dispatch:<uuid>'
+```
+
+```json
+{ "items": [
+  { "task": "task-1", "role": "implementer", "model": "model-a", "fallbackModel": "model-b" },
+  { "task": "task-2", "role": "reviewer", "model": "model-c" }
+] }
+```
+
+`schema v6` 的 `task_dispatches`/`dispatch_batches` 只持久化意图、来源、角色、模型、状态与汇总；任务必须已经存在且属于同一项目，不会自动创建任务、启动代理或调度模型。创建批次以 request ID 幂等（同一 request ID + 相同内容返回原批）；状态更新用期望状态做乐观并发检查，`failed` 可用回退模型回到 `queued`。DSH/Codex 的能力声明均为 `parallelTasks: "manual-metadata-only"`，需要人工接续；不假装存在真实并行调度。
+
 ### 4. 会话 B：确认并读取状态
 
 在同一项目新建会话 B，先 `recall_resume({})` 查看候选，由用户用原生选择或单独一行 `继续任务 task-1` 确认，然后：
@@ -240,6 +266,13 @@ recall_resume({ "taskId": "task-1", "includeHotSlice": true })
 
 返回值包含任务状态、当前版本、最近一次交接和项目规则。`includeHotSlice` 会按草稿与上次交接引用的证据 ID，在 2000 字符预算内附带短片段；没有可用证据时返回 `hotSliceStatus`（`empty`/`partial`/`ready`），并给出原因和下一步动作，不会从草稿文字猜造证据。
 
+热切片规则：
+
+- 当前草稿显式 `evidenceIds` 永远排在上次交接引用之前；每组内按 Next/Gaps 关键词相关性稳定排序。
+- 引用不足时，可从最近一次成功交接的已归档工具调用/结果（含错误现场）确定性补充最多 2 条。每条带 `source`（`draft`/`handoff`/`archive`）、`origin.digest`/`sessionId`/`seq`、`textOffset` 和 `historical:true`，并提示这是历史摘录，不是当前工作区。
+- 当前草稿比交接新时返回 `staleHandoff:true` 和说明；撤回/被替代/派生/仅预览/教程/跨任务证据不会进入热切片。
+- `includeGapChecks:true` 会额外返回有界 `gapChecks`：解析七段稿的 Gaps，逐项给出 `recall_read` 候选（Resource 带 `layer:"L2"`，外置原件带 `view:"original"`）或 `no-hit`；当前 revision 不会被当作查证证据，所有条目都带 `requiresCurrentWorkspace:true`。它只读存档，不读取磁盘文件；宿主必须自己检查当前文件并与历史证据对比后才能声称已验证。
+
 ### 5. 检索与按 ID 读
 
 ```javascript
@@ -247,6 +280,24 @@ recall_search({ "query": "314159", "sourceType": "tool-result" })
 ```
 
 `recall_search` 默认把资源正文和真实工具结果排在聊天提及与草稿之前，最多返回 10 条；`limited` 表示还有未返回的匹配，`unavailableHostSessions` 表示有宿主会话未能查询。`sourceType` 可选值为 `resource`、`tool-result`、`tool-call`、`chat-message`、`draft`。`tutorialOnly:true` 是教程专用开关，只查活动教程资源，详见下文「教程资源（用户要求时主动检索）」。
+
+### 5.0 语义与混合检索（显式启用）
+
+默认仍是纯关键词模式。只有操作者/代理显式调用索引或传入 `mode` 时才访问本地 embedding 服务：
+
+```javascript
+recall_semantic_index({ "evidenceIds": ["resource:<uuid>", "event:<...>"] })
+recall_search({ "query": "连接池超时的排查思路", "mode": "hybrid" })
+```
+
+配置（DSH/Codex 进程环境）：
+
+- `SESSIONRECALL_EMBEDDING_URL`：OpenAI 兼容 `/v1/embeddings` 的绝对 URL；默认只允许 loopback（`127.0.0.1`/`localhost`/`::1`），拒绝 URL 凭据并禁用重定向。
+- `SESSIONRECALL_EMBEDDING_MODEL`：模型名；`SESSIONRECALL_EMBEDDING_SIGNATURE` 可覆盖签名（默认 `模型@origin`）。
+- `SESSIONRECALL_EMBEDDING_API_KEY` 可选；`SESSIONRECALL_EMBEDDING_TIMEOUT_MS` 默认 15000；`SESSIONRECALL_EMBEDDING_BATCH` 默认 16、最大 64。
+- 允许非 loopback 必须显式设置 `SESSIONRECALL_EMBEDDING_ALLOW_REMOTE=1`，表示接受把选段/查询发送到该端点。
+
+语义索引按任务作用域保存 `project/task/evidence_id/signature`，向量是派生数据：不写入 JSONL 逻辑备份，换模型/端点后需重新显式索引。索引前核对证据摘要、活动状态和任务作用域；撤回/被替代/教程/派生/仅预览/项目共享资源会被拒绝。`semantic` 返回余弦候选；`hybrid` 把归档关键词结果与语义结果做 RRF 融合（每路最多 20 条，最终最多 10 条），默认关键词路径不变。缺少配置或服务失败会返回明确错误，不会静默回退成假语义结果。
 
 拿到证据 ID 后回读：
 
@@ -261,22 +312,34 @@ recall_read({ "evidenceId": "event:<base64url-id>" })
 - `view:"event"` 读取原始事件视图，`view:"original"` 只用于已经核验的外置原件；
 - L0/L1 只适用于资源，且不能与 `offset`/`view` 同时使用。
 
+### 5.1 关系扩展
+
+拿到一个确定的证据 ID 后，可以沿**已由操作者批准**的关系做有界扩展：
+
+```javascript
+recall_expand({ "evidenceId": "resource:<uuid>", "maxDepth": 2, "limit": 10 })
+```
+
+默认 1 跳、最多 2 跳；默认 5 条、最多 10 条；每个节点最多检查 20 条边，单次最多 100 条。端点、每跳的支撑证据和引文必须仍然有效，失效节点不能作为中转。结果按跳数、语义明确程度和稳定 ID 排序；`contradicts` 边会返回 `conflict:true`，但不会继续扩展。每跳带 `relationId`、方向、理由和 `refs`（证据 ID + 精确原文引用）；整个 UTF-8 JSON 响应超过 8 KiB 时按整条候选裁剪，并返回 `truncated`、`truncationReason`（`limit`/`edge-budget`/`byte-budget`）和 `dropped`。`exploredDepth` 说明实际探索到第几层。
+
 ### 6. 继续工作
 
 按回读的证据继续，再以当前版本为基线保存下一版。`recall_resume` 的 `handoffIsStale` 为 `true` 时说明交接之后草稿又变过，需要重新交接。
 
-## 九个 recall 工具
+## 十一个 recall 工具
 
-插件只在 DSH 会话内注册这 9 个工具。`recall_status` 与 `recall_resume` 负责就绪检查和绑定；其余 7 个工具都要求当前会话已经绑定任务。
+插件只在 DSH 会话内注册这 11 个工具。`recall_status` 与 `recall_resume` 负责就绪检查和绑定；其余 9 个工具都要求当前会话已经绑定任务。
 
 | 工具 | 作用 | 常用调用 |
 | --- | --- | --- |
 | `recall_status` | 检查宿主、存储和已加载 Bundle 是否就绪 | `recall_status({})` |
-| `recall_resume` | 列出候选任务，或在用户确认后绑定并读取状态。`taskId` 与 `confirmSelection` 互斥 | `recall_resume({})`、`recall_resume({ "confirmSelection": true })`、`recall_resume({ "taskId": "task-1", "includeHotSlice": true })` |
+| `recall_resume` | 列出候选任务，或绑定并读取状态。`taskId` 与 `confirmSelection` 互斥；`includeHotSlice`/`includeGapChecks` 显式开启热切片与 Gaps 查证清单 | `recall_resume({})`、`recall_resume({ "confirmSelection": true })`、`recall_resume({ "taskId": "task-1", "includeHotSlice": true, "includeGapChecks": true })` |
 | `recall_save` | 用七段草稿保存任务状态 | `recall_save({ "expectedRevisionId": null, "draft": { ... }, "requestId": "save-1" })` |
 | `recall_handoff` | 归档源会话，供其他会话接手 | `recall_handoff({ "expectedRevisionId": "<rev>", "evidenceIds": ["event:..."], "requestId": "handoff-1" })` |
 | `recall_search` | 在当前任务证据中按关键词检索；`tutorialOnly:true` 只查教程 | `recall_search({ "query": "token", "sourceType": "tool-result" })`、`recall_search({ "query": "端口占用", "tutorialOnly": true })` |
 | `recall_read` | 按证据 ID 分层读取或分页 | `recall_read({ "evidenceId": "resource:<uuid>", "layer": "L1" })` |
+| `recall_expand` | 沿已批准关系做有界扩展；冲突边只提示、不继续 | `recall_expand({ "evidenceId": "resource:<uuid>", "maxDepth": 2 })` |
+| `recall_relation_propose` | 提交关系提案，等待操作者在 CLI 审批；待审关系不参与扩展 | `recall_relation_propose({ "requestId": "rel-1", "proposals": [{ "source": "resource:a", "target": "resource:b", "type": "implements", "reason": "...", "citations": [{ "evidenceId": "resource:a", "quote": "..." }] }] })` |
 | `recall_resource_list` | 列出当前任务可见的活动资源，不返回正文；`tutorialOnly:true` 只列教程 | `recall_resource_list({ "limit": 20, "offset": 0 })`、`recall_resource_list({ "tutorialOnly": true })` |
 | `recall_resource_save` | 追加资源，可指定父版本形成不可变版本链；教程按 Markdown 模板校验 | `recall_resource_save({ "label": "接口约定", "body": "...", "parent": null, "requestId": "res-1" })` |
 | `recall_propose_rule` | 提交项目规则草案，等待人工批准 | `recall_propose_rule({ "expectedRevisionId": null, "body": "所有迁移必须先写回滚脚本" })` |
@@ -289,6 +352,7 @@ recall_read({ "evidenceId": "event:<base64url-id>" })
 - 教程正文必须带首行标记和八个必填节；教程父版本的后继必须仍是教程，普通父版本的后继不能加标记。要整理旧资料，另存一条不带 `parent` 的新教程。
 - `tutorialOnly:true` 只能与省略的 `sourceType` 或 `sourceType:"resource"` 组合，且不能带 `sessionId`；默认搜索与清单不返回教程。
 - `recall_propose_rule` 只是提案，操作者需用 `rule-show` 核对正文摘要，再用 `rule-approve` 批准。
+- `recall_relation_propose` 同样只是提案：AI 两端都不能审批，只有 CLI 的 `relation-review` + `relation-approve` 能让关系生效；审批前 `recall_expand` 看不到它。
 
 ## 项目级与任务级边界
 
@@ -306,7 +370,59 @@ node .\dist\admin.js resource-withdraw demo-project task-1 'resource:<uuid>'
 node .\dist\admin.js project-save demo-project - .\draft.json
 node .\dist\admin.js rule-show '<proposal-id>'
 node .\dist\admin.js rule-approve '<proposal-id>' '<body-sha256>'
+node .\dist\admin.js relation-propose demo-project task-1 .\relations.json
+node .\dist\admin.js relation-review demo-project task-1 'batch:<uuid>'
+node .\dist\admin.js relation-approve demo-project task-1 'batch:<uuid>' '<review-digest>'
+node .\dist\admin.js relation-reject demo-project task-1 'batch:<uuid>' '<review-digest>' "理由"
+node .\dist\admin.js relation-withdraw demo-project task-1 'relation:<uuid>'
+node .\dist\admin.js legacy-resource-plan .\legacy-selection.json .\legacy-batch.json
+node .\dist\admin.js legacy-resource-apply .\legacy-batch.json
 ```
+
+## 关系联想与提案
+
+关系只存在一张 `relations` 表里，作用域严格等于绑定任务。提案文件是
+`{ "requestId": "...", "proposals": [{ "source", "target", "type", "reason", "citations": [{ "evidenceId", "quote" }] }] }`；
+`type` 取 `implements`、`derived_from`、`contradicts`、`related_to`，对称边会规范化端点顺序。
+
+- 端点与引文只接受同项目同任务的活动非教程 Resource、任务草稿修订或完整可读归档事件；项目级资源、其他任务、预览节点、派生结果和已作废/被替代版本都会被拒绝。引文必须能在原文里精确找到：归档事件核对 `external-original` 原件，草稿同时接受回读的 JSON 字节和未转义的字段文本。
+- 同一 `requestId` 重试返回原结果；已有待确认或已生效的同一条边返回已有记录，不会重复建边。与已拒绝记录完全相同的提案会复用那条拒绝记录并标记 `previouslyRejected`，只有内容不同才会重新进入队列。
+- `relation-review` 显示端点、方向、理由、原文引用、批号和审阅摘要，并给出可直接执行的 approve/reject 命令。摘要绑定所选 ID 集合与每行内容；确认时在同一个写事务里复核摘要、行摘要、端点状态和引文，任一项变化整批拒绝写入。
+- 拒绝不要求端点仍然有效，已失效候选也能记录决定；撤回只针对已生效关系，保留审批与撤回审计。
+- Codex 与 DSH 都只注册 `recall_relation_propose` 和 `recall_expand`，绑定后调用同一个 MemoryStore 实现；任一端提交的提案在 CLI 批准后，另一端下一次 `recall_expand` 即可发现并按 ID 回读。`recall_expand` 的跳数、条数、边数、方向和 8 KiB 预算见上文「5.1 关系扩展」。
+
+## 旧会话片段批量导入
+
+旧会话关闭后，可以用操作者命令把导出文件中的行段导入指定任务，生成普通 Resource；不触碰交接水位、会话绑定和草稿。
+
+```powershell
+node .\dist\admin.js legacy-resource-plan .\selection.json .\batch.json
+node .\dist\admin.js legacy-resource-apply .\batch.json
+```
+
+```json
+{
+  "projectId": "demo-project",
+  "taskId": "task-1",
+  "sources": [{
+    "path": "C:\\exports\\session.md",
+    "label": "旧会话 A",
+    "session": "optional-session-id",
+    "segments": [
+      { "startLine": 10, "endLine": 25, "label": "可选片段名", "eventStart": 100, "eventEnd": 120 }
+    ]
+  }]
+}
+```
+
+- 行号是 1-based，首尾都包含。只支持 UTF-8 文本/Markdown；文件开头一个 UTF-8 BOM 会被剥离，段内出现的 U+FEFF 保留。
+- 支持 LF 与 CRLF：正文取首行行首到末行行尾之间的原始字节，段内换行符原样保留，末行之后的换行符不计入正文。批次里的 `startByte`/`endByte` 相对于剥离开头 BOM 后的内容。
+- `plan` 只读目标库（v1/v2 也能预览，不迁移、不建库），并独占创建 `batch.json`；不会覆盖 selection、源文件或已有批次。批次只保存有界预览（首末行各最多 160 字符）、来源/片段摘要、行列/字节位置、可选会话/事件定位和重复提示。
+- `apply` 要求目标库已是当前 schema；v1/v2 会明确拒绝并提示先单独授权迁移。它会重验批次摘要、源文件摘要、行数、每段字节数/摘要/预览；全部通过后才在一个事务中插入 Resource 和批次收据。
+- 正文保持选段原样。Resource 标签至少包含来源标签和 `L<start>-L<end>`；`sourceSession` 保存可选会话，`sourceEvidenceId` 保存 `legacy:<source-sha256>:L<start>-L<end>:<segment-sha256>[:session=…][:event=a-b]` 审计串；正式入库的 Resource 不写入本机绝对路径。
+- 同一批次重试直接返回原 `resource:` ID，即使源文件已经删除；并发重试由写事务内的收据检查避免重复。
+- 限界：单批最多 20 个来源、100 段；单文件 ≤128 MiB 且 ≤200 万行；单批选段总量 ≤32 MiB；每段 ≤16 MiB。超限整批停止。导错可用 `resource-withdraw` 软作废。
+- 两个新命令必须显式设置绝对 `SESSIONRECALL_DATA_DIR`，否则拒绝执行，避免误用默认日常库。
 
 ## 教程资源（用户要求时主动检索）
 
@@ -392,11 +508,11 @@ node .\dist\admin.js resource-add demo-project task-1 "任务教程" .\tutorial.
 node .\dist\admin.js resource-withdraw demo-project - 'resource:<uuid>'
 ```
 
-## 历史数据：v1 与 v2
+## 历史数据：v1、v2 与 v3
 
-- **v1** 只有基础资源表；**v2** 增加了写入者、来源会话、来源证据、父版本、作废信息和重复标记，并支持不可变版本链。
-- 当前 `schemaVersion` 为 `2`。v1 数据库在首次打开时于一个事务内原地升级，保留资源 ID、正文、草稿和交接引用；升级失败会整体回滚。
-- 旧 v1 JSONL 仍可导入。升级前请先备份数据库和已有 JSONL。
+- **v1** 只有基础资源表；**v2** 增加了写入者、来源会话、来源证据、父版本、作废信息和重复标记，并支持不可变版本链；**v3** 只新增一张 `relations` 表，不改动既有表。
+- 当前 `schemaVersion` 为 `6`。首次打开旧库时在单个事务内逐级升级：v1→v2 resource、v2→v3 relations、v3→v4 embeddings、v4→v5 handoff_attempts、v5→v6 task_dispatches；资源 ID、正文、草稿、交接引用和归档水位保持不变，失败整体回滚。语义向量是派生索引，不进入 JSONL 备份。
+- v1–v5 JSONL 都可导入；v1/v2 备份不得包含关系行。v3 备份会校验关系摘要，并要求端点与引文在同一任务中存在（允许已撤回或被替代的历史）。升级前请先备份数据库和已有 JSONL。
 
 ## 数据目录（默认与覆盖）
 
@@ -442,9 +558,10 @@ node .\dist\admin.js import $backup
 不要把 `import` 指回原库或任何已有数据的目录：导入要求目标存储为空，否则会直接失败。要让目标 DSH 使用恢复后的库，用同一个绝对路径为该 DSH 进程设置 `SESSIONRECALL_DATA_DIR`（例如在启动脚本、服务配置或会话环境中注入），确保管理命令和 DSH 看到的是同一个目录。
 
 - SQLite 数据库是二进制文件；JSONL 是明文文本，可能包含完整会话内容、任务草稿、资源正文和工具输出。
-- 导出文件是 JSONL：首行是格式与 `schemaVersion` 头，中间逐行是表记录，末行是行数与 SHA-256 清单。
-- 导入要求目标存储为空，并会校验每行的证据 ID、摘要和规则提案摘要。
-- 备份 v1 库时，先用生成该 v1 库的旧版管理命令导出，或在停止 DSH/查看器后做 SQLite 一致快照；不要用新版 CLI 先打开它，否则打开时会升级为 v2。
+- 导出文件是 JSONL：首行是格式与 `schemaVersion` 头，中间逐行是表记录（含 handoff_attempts、task_dispatches、dispatch_batches），末行是行数与 SHA-256 清单；语义向量属于派生索引，不导出。
+- 导入要求目标存储为空，并会校验每行的证据 ID、摘要、规则提案摘要，以及关系摘要和关系端点/引文的任务作用域。
+- 语义向量是派生索引，不写入 JSONL 备份；恢复后按需用 `recall_semantic_index` 重建。v1–v5 备份仍可导入当前 schema。
+- 备份 v1 或 v2 库时，先用生成该库的旧版管理命令导出，或在停止 DSH/查看器后做 SQLite 一致快照；不要用新版 CLI 先打开它，否则打开时会升级为 v3。
 - 把备份保存在受控的本地目录，不要放在仓库根目录，也不要提交到 Git 或上传到公共位置。
 
 ## 工作区与 Git 隐私
@@ -464,9 +581,10 @@ python -B scripts/memory-viewer.py --db E:\memory-resource\memory.sqlite
 ```
 
 - 需要 Python 3.12+ 和 Tk（已在 Python 3.12 上验证）。
-- 直接读取 SQLite v1/v2，只读、离线，不启动 DSH；可在 GUI 中选择或切换数据库文件，无效路径不会创建新文件。
-- 可浏览任务草稿、项目规则、资源及其版本历史/作废状态、交接记录和归档证据；列表与正文分页显示，中文与表情正常。
-- 已在 Python 3.12 上验收：v1/v2 库、GUI 选库/切库、无效路径、中文/表情、列表/正文分页、资源历史/作废、长外置结果完整分页、16,500,015 字节资源、运行中 WAL 可读，以及只读打开前后主库与 WAL 摘要不变。
+- 直接读取 SQLite v1–v6，只读、离线，不启动 DSH；可在 GUI 中选择或切换数据库文件，无效路径不会创建新文件。
+- v3+ 库可在「关系」列表查看端点、方向、状态、理由和引用出处；待审关系显示批号并给出 `relation-review` / `relation-approve` 的复制命令。查看器本身不写库，审批仍走 CLI。v4 `embeddings` 与 v5 `handoff_attempts` 会被识别但不渲染向量。
+- 可浏览任务草稿、项目规则、资源及其版本历史/作废状态、交接记录、归档证据和关系；列表与正文分页显示，中文与表情正常。
+- 已在 Python 3.12 上验收：v1–v5 库、GUI 选库/切库、无效路径、中文/表情、列表/正文分页、资源历史/作废、长外置结果完整分页、16,500,015 字节资源、运行中 WAL 可读，以及只读打开前后主库与 WAL 摘要不变。
 - 它是源码仓库附带程序，不随 Bundle 安装到 DSH profile。
 
 ## 常见排错

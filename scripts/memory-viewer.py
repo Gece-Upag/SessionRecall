@@ -32,12 +32,18 @@ APP_TITLE = "SessionRecall 记忆查看器（只读）"
 PROJECT_SCOPE = "（项目主稿）"
 DEFAULT_PAGE_SIZE = 50
 DEFAULT_BODY_PAGE_CHARS = 32000
-TYPE_LABELS = ("草稿历史", "资源", "交接", "归档证据", "规则")
+TYPE_LABELS = ("草稿历史", "资源", "交接", "归档证据", "规则", "关系", "分派")
 
 SCHEMA_TABLES = {
     "projects", "tasks", "bindings", "revisions", "archive_watermarks", "events",
     "resources", "handoffs", "receipts", "rule_proposals", "rule_revisions", "active_rules",
 }
+# v3 relations, v4 embeddings, v5 handoff attempts. Older databases keep working;
+# the viewer does not render embeddings, but must not reject a newer store.
+SCHEMA_TABLES_V3 = SCHEMA_TABLES | {"relations"}
+SCHEMA_TABLES_V4 = SCHEMA_TABLES_V3 | {"embeddings"}
+SCHEMA_TABLES_V5 = SCHEMA_TABLES_V4 | {"handoff_attempts"}
+SCHEMA_TABLES_V6 = SCHEMA_TABLES_V5 | {"task_dispatches", "dispatch_batches"}
 
 
 def resolve_database(
@@ -79,13 +85,16 @@ def open_readonly(path: Path) -> sqlite3.Connection:
         connection.execute("PRAGMA query_only=ON")
         connection.execute("PRAGMA busy_timeout=2000")
         version = schema_version(connection)
-        if version not in (1, 2):
-            raise ValueError(f"不支持的 SessionRecall schema 版本：{version}（仅支持 1 或 2）")
+        if version not in (1, 2, 3, 4, 5, 6):
+            raise ValueError(f"不支持的 SessionRecall schema 版本：{version}（仅支持 1–6）")
         tables = {
             str(row[0]) for row in connection.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")
         }
-        missing = SCHEMA_TABLES - tables
+        required = (SCHEMA_TABLES if version < 3 else SCHEMA_TABLES_V3 if version == 3
+                    else SCHEMA_TABLES_V4 if version == 4 else SCHEMA_TABLES_V5 if version == 5
+                    else SCHEMA_TABLES_V6)
+        missing = required - tables
         if missing:
             raise ValueError("不是可识别的 SessionRecall 数据库，缺少表：" + ", ".join(sorted(missing)))
     except Exception:
@@ -424,6 +433,69 @@ class ViewerModel:
             ).fetchone()
         return dict(row) if row is not None else None
 
+    # ---- relations -------------------------------------------------------
+    def relations(
+        self, project: str, task: str | None, offset: int, limit: int, query: str = ""
+    ) -> dict[str, Any]:
+        where = ["r.project=?"]
+        params: list[Any] = [project]
+        if task is not None:
+            where.append("r.task=?")
+            params.append(task)
+        text = (query or "").strip()
+        if text:
+            where.append(
+                "(instr(lower(r.id),lower(?))>0 OR instr(lower(r.batch_id),lower(?))>0 "
+                "OR instr(lower(r.type),lower(?))>0 OR instr(lower(r.status),lower(?))>0 "
+                "OR instr(lower(r.reason),lower(?))>0 OR instr(lower(r.source_id),lower(?))>0 "
+                "OR instr(lower(r.target_id),lower(?))>0)"
+            )
+            params.extend([text] * 7)
+        predicate = " AND ".join(where)
+        count_sql = f"SELECT count(*) FROM relations r WHERE {predicate}"
+        select_sql = (
+            "SELECT r.id,r.batch_id,r.type,r.status,r.source_id,r.target_id,r.reason,"
+            "r.proposer,r.created,r.approver,r.approved_at,r.rejected_by,r.rejected_at,"
+            "r.reject_reason,r.withdrawn_by,r.withdrawn_at "
+            f"FROM relations r WHERE {predicate} "
+            "ORDER BY CASE r.status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END,"
+            " r.created DESC,r.rowid DESC"
+        )
+        return _page(self.connection, count_sql, params, select_sql, params, offset, limit)
+
+    def relation_detail(self, relation_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM relations WHERE id=?", (relation_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    # ---- dispatches ------------------------------------------------------
+    def dispatches(
+        self, project: str, task: str | None, offset: int, limit: int, query: str = ""
+    ) -> dict[str, Any]:
+        where = ["project=?"]
+        params: list[Any] = [project]
+        if task is not None:
+            where.append("task=?")
+            params.append(task)
+        text = (query or "").strip()
+        if text:
+            where.append("(instr(lower(id),lower(?))>0 OR instr(lower(task),lower(?))>0 "
+                         "OR instr(lower(status),lower(?))>0 OR instr(lower(model),lower(?))>0 "
+                         "OR instr(lower(role),lower(?))>0)")
+            params.extend([text] * 5)
+        predicate = " AND ".join(where)
+        count_sql = f"SELECT count(*) FROM task_dispatches WHERE {predicate}"
+        select_sql = ("SELECT * FROM task_dispatches WHERE " + predicate
+                      + " ORDER BY created DESC,rowid DESC")
+        return _page(self.connection, count_sql, params, select_sql, params, offset, limit)
+
+    def dispatch_detail(self, dispatch_id: str) -> dict[str, Any] | None:
+        row = self.connection.execute(
+            "SELECT * FROM task_dispatches WHERE id=?", (dispatch_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
 
 # ---------------------------------------------------------------------------
 # Tk presentation.  All model access above is independent of widget callbacks.
@@ -690,6 +762,10 @@ class MemoryViewer:
                 page = self.model.handoffs(project, task, self.offset, self.page_size, query)
             elif kind == "归档证据":
                 page = self.model.events(project, task, self.offset, self.page_size, query)
+            elif kind == "关系":
+                page = self.model.relations(project, task, self.offset, self.page_size, query)
+            elif kind == "分派":
+                page = self.model.dispatches(project, task, self.offset, self.page_size, query)
             else:
                 page = self.model.rules(project, self.offset, self.page_size, query)
         except Exception as error:  # noqa: BLE001
@@ -724,6 +800,10 @@ class MemoryViewer:
             return str(row.get("id") or "")
         if kind == "归档证据":
             return f"seq {row.get('seq')} · {row.get('type')}"
+        if kind == "关系":
+            return f"{row.get('status')} · {row.get('type')} · {str(row.get('source_id') or '')[:18]} → {str(row.get('target_id') or '')[:18]}"
+        if kind == "分派":
+            return f"{row.get('status')} · {row.get('task')} · {row.get('role')} · {row.get('model')}"
         return f"{row.get('kind')} · {row.get('scope')}"
 
     def _row_meta(self, kind: str, row: dict[str, Any]) -> str:
@@ -736,6 +816,10 @@ class MemoryViewer:
             return f"{row.get('created')} · rev={str(row.get('revision') or '')[:8]} · seq={row.get('end_seq')}"
         if kind == "归档证据":
             return f"{row.get('observed_at')} · {row.get('session')} · {row.get('completeness')}"
+        if kind == "关系":
+            return f"{row.get('batch_id')} · {row.get('created')} · {row.get('reason') or ''}"
+        if kind == "分派":
+            return f"{row.get('id')} · {row.get('batch_id')} · {row.get('updated')}"
         return f"{row.get('id')} · {row.get('created')}"
 
     def _list_page(self, direction: int) -> None:
@@ -851,6 +935,53 @@ class MemoryViewer:
                     self._start_original(row["id"], int(detail.get("original_chars") or 0))
                 else:
                     self._set_text(self.original_text, "此事件没有已保留的外置原文。")
+            elif kind == "分派":
+                detail = self.model.dispatch_detail(row["id"])
+                if not detail:
+                    return
+                self._set_text(self.detail_text, self._detail_lines((
+                    ("分派 ID", detail.get("id")), ("批号", detail.get("batch_id")),
+                    ("任务", detail.get("task")), ("状态", detail.get("status")),
+                    ("角色", detail.get("role")), ("模型", detail.get("model")),
+                    ("回退模型", detail.get("fallback_model")), ("来源", detail.get("source")),
+                    ("父分派", detail.get("parent")), ("摘要", detail.get("summary")),
+                    ("错误", detail.get("error")), ("创建", detail.get("created")),
+                    ("更新", detail.get("updated")),
+                )))
+                self._set_text(self.content_text,
+                               "SessionRecall 只持久化分派意图与状态，不启动代理或模型调度。")
+            elif kind == "关系":
+                detail = self.model.relation_detail(row["id"])
+                if not detail:
+                    return
+                status = str(detail.get("status") or "")
+                pending = status == "pending"
+                task = detail.get("task")
+                command = (
+                    f'node dist/admin.js relation-review {self.project_var.get()} {task} "{detail.get("batch_id")}"\n'
+                    "再按 relation-review 输出的 digest 执行 relation-approve / relation-reject。"
+                    if pending else "此关系不是待审状态；查看器保持只读。"
+                )
+                self._set_text(self.detail_text, self._detail_lines((
+                    ("关系 ID", detail.get("id")), ("批号", detail.get("batch_id")),
+                    ("状态", status), ("类型", detail.get("type")),
+                    ("项目", detail.get("project")), ("任务", task),
+                    ("源端点", detail.get("source_id")), ("目标端点", detail.get("target_id")),
+                    ("方向", f"{detail.get('source_id')} → {detail.get('target_id')}"),
+                    ("理由", detail.get("reason")), ("提议者", detail.get("proposer")),
+                    ("创建时间", detail.get("created")), ("审批者", detail.get("approver")),
+                    ("批准时间", detail.get("approved_at")), ("拒绝者", detail.get("rejected_by")),
+                    ("拒绝时间", detail.get("rejected_at")), ("拒绝理由", detail.get("reject_reason")),
+                    ("撤回者", detail.get("withdrawn_by")), ("撤回时间", detail.get("withdrawn_at")),
+                    ("摘要", detail.get("summary")),
+                )))
+                read_paths = (
+                    f'recall_read({{ "evidenceId": "{detail.get("source_id")}" }})\n'
+                    f'recall_read({{ "evidenceId": "{detail.get("target_id")}" }})'
+                )
+                self._set_text(self.content_text,
+                               pretty_json(detail.get("citations")) + "\n\n端点回读：\n" + read_paths
+                               + "\n\n" + command)
             else:
                 detail = self.model.rule_detail(row.get("kind"), row["id"])
                 if not detail:

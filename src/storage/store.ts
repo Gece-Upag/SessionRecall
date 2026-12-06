@@ -8,7 +8,16 @@ import {
   type Binding, type Draft, type Evidence,
 } from '../core/model.js'
 import { isTutorial, tutorialPredicate, validateTutorialBody } from '../core/tutorial.js'
-import { resourcesIndexesV2, resourcesV2, schema, schemaVersion } from './schema.js'
+import { cosineSimilarity, validateVector, vectorBlob, vectorFromBlob, type SemanticHit } from './semantic.js'
+import {
+  batchSummary as relationBatchSummary, expandLimits, normalizeRelationEndpoints, relationLimits, relationStatuses,
+  relationSummary, relationTypeRank, relationTypes,
+  reviewDigest as relationReviewDigest, validateRelationProposal,
+  type RelationCitation, type RelationHop, type RelationProposal, type RelationScope, type RelationStatus,
+  type RelationTarget, type RelationType,
+} from './relations.js'
+import { dispatchesV6, embeddingsV4, handoffAttemptsV5, relationsV3, resourcesIndexesV2, resourcesV2, schema, schemaVersion } from './schema.js'
+import type { LegacyImportItem } from './legacy.js'
 
 type SqlValue = string | number | null
 type Task = { id: string; current_revision: string | null }
@@ -19,8 +28,8 @@ type EvidenceRow = {
   body: string; original: string | null; completeness: Evidence['completeness']; searchable: string; digest: string
 }
 interface ReceiptKey {
-  binding: Binding
-  operation: 'save' | 'handoff' | 'resource-save'
+  binding: RelationScope
+  operation: 'save' | 'handoff' | 'resource-save' | 'relation-propose' | 'legacy-resource-import'
   requestId: string
   input: unknown
 }
@@ -41,6 +50,21 @@ interface ResourceReceipt {
 interface ResourceOptions {
   parent: string | null; writer: string; sourceSession: string | null
   sourceEvidenceId: string | null; possibleDuplicateOf: string | null
+}
+type RelationRow = {
+  id: string; batch_id: string; project: string; task: string; type: RelationProposal['type']
+  source_id: string; target_id: string; reason: string; citations: string; summary: string
+  status: RelationStatus; proposer: string; source_session: string | null; created: string
+  approver: string | null; approved_at: string | null
+  rejected_by: string | null; rejected_at: string | null; reject_reason: string | null
+  withdrawn_by: string | null; withdrawn_at: string | null
+}
+interface RelationEndpoint {
+  evidenceId: string; kind: 'resource' | 'draft' | 'event' | 'unknown'; type: string
+  title: string | null; texts?: string[]; available: boolean; reason: string | null
+}
+interface ExpandCandidate {
+  target: string; type: string; title: string | null; hop: number; conflict: boolean; path: RelationHop[]
 }
 
 export const defaultDirectory = () => process.env.SESSIONRECALL_DATA_DIR ?? join(homedir(), '.sessionrecall')
@@ -73,6 +97,74 @@ function handoff(row: HandoffRow | undefined) {
   }
 }
 
+/**
+ * Draft revisions are stored as canonical JSON, so a quote copied from the
+ * logical draft text contains real newlines while the stored bytes contain
+ * `\n` escapes. Accept the retrieved JSON bytes and each field value, so a
+ * verified quote always corresponds to text recall_read can show.
+ */
+function draftCitationTexts(body: string): string[] {
+  const texts = [body]
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const value of Object.values(parsed)) {
+        if (typeof value === 'string') texts.push(value)
+        else if (Array.isArray(value)) {
+          for (const item of value) if (typeof item === 'string') texts.push(item)
+        }
+      }
+    }
+  } catch {
+    // A malformed legacy body is still citable byte-for-byte.
+  }
+  return texts
+}
+
+function candidateSemanticRank(candidate: ExpandCandidate): number {
+  return Math.min(...candidate.path.map(hop => relationTypeRank[hop.type]))
+}
+
+function compareExpandCandidates(left: ExpandCandidate, right: ExpandCandidate): number {
+  // A conflict-terminated path must never shadow a non-conflict path to the same
+  // node: the non-conflict path is the one that can continue to the next layer.
+  if (left.conflict !== right.conflict) return left.conflict ? 1 : -1
+  if (left.hop !== right.hop) return left.hop - right.hop
+  const rank = candidateSemanticRank(left) - candidateSemanticRank(right)
+  if (rank !== 0) return rank
+  if (left.target !== right.target) return left.target < right.target ? -1 : 1
+  const leftPath = left.path.map(hop => hop.relationId).join('\u0000')
+  const rightPath = right.path.map(hop => hop.relationId).join('\u0000')
+  return leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0
+}
+
+interface DispatchInput {
+  task: string; role: string; model: string; fallbackModel?: string | null; parent?: string | null
+}
+interface DispatchRow {
+  id: string; project: string; task: string; batch_id: string; role: string; model: string
+  fallback_model: string | null; status: string; source: string; summary: string | null
+  error: string | null; parent: string | null; created: string; updated: string
+}
+
+function validateDispatchInput(value: unknown, index: number): DispatchInput {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`Dispatch ${index + 1} must be an object`)
+  }
+  const input = value as Record<string, unknown>
+  const allowed = ['task', 'role', 'model', 'fallbackModel', 'parent']
+  if (Object.keys(input).some(key => !allowed.includes(key))) throw new Error('Unknown dispatch field')
+  return {
+    task: identifier(input.task, 'dispatch task'),
+    role: requiredText(input.role, 'dispatch role', 120),
+    model: requiredText(input.model, 'dispatch model', 160),
+    ...(input.fallbackModel === undefined || input.fallbackModel === null
+      ? {} : { fallbackModel: requiredText(input.fallbackModel, 'fallback model', 160) }),
+    ...(input.parent === undefined || input.parent === null
+      ? {} : { parent: requiredText(input.parent, 'parent dispatch', 120) }),
+  }
+}
+
 export class MemoryStore {
   readonly directory: string
   readonly database: DatabaseSync
@@ -102,6 +194,18 @@ export class MemoryStore {
             DROP TABLE resources_v1;
             ${resourcesIndexesV2}
           `)
+        }
+        if (version === 1 || version === 2) {
+          // v2 data is untouched; relations are additive and start empty.
+          this.database.exec(relationsV3)
+        }
+        if (version === 1 || version === 2 || version === 3) {
+          // v4 only adds the explicit semantic index; vectors start empty.
+          this.database.exec(embeddingsV4)
+        }
+        if (version === 1 || version === 2 || version === 3 || version === 4 || version === 5) {
+          if (version !== 5) this.database.exec(handoffAttemptsV5)
+          this.database.exec(dispatchesV6)
           this.database.exec(`PRAGMA user_version=${schemaVersion}`)
           return
         }
@@ -292,7 +396,10 @@ export class MemoryStore {
   commitHandoff(binding: Binding, expected: string, cut: number, records: Evidence[], ids: string[], key: ReceiptKey) {
     return this.write(() => {
       const previous = this.receipt<NonNullable<ReturnType<typeof handoff>>>(key)
-      if (previous) return previous
+      if (previous) {
+        this.recordCompletedHandoff(binding, key.requestId, expected, cut, previous)
+        return previous
+      }
       const actual = this.task(binding.project, binding.task).current_revision
       if (actual !== expected) throw new Error(`Revision conflict; current revision is ${actual ?? 'empty'}`)
       const oldCut = this.watermark(binding.host, binding.session)
@@ -337,8 +444,86 @@ export class MemoryStore {
         row.host, row.session, row.end_seq, row.evidence_ids, row.created)
       const result = handoff(row)!
       this.recordReceipt(key, result)
+      this.recordCompletedHandoff(binding, key.requestId, expected, cut, result)
       return result
     })
+  }
+
+  private recordCompletedHandoff(
+    binding: Binding, requestId: string, expected: string, cut: number,
+    result: NonNullable<ReturnType<typeof handoff>>,
+  ): void {
+    const time = now()
+    this.run(`INSERT INTO handoff_attempts(
+      project,task,request_id,expected_revision,revision,host,session,phase,status,cut,recoverable,
+      error,handoff_id,updated
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(project,task,request_id) DO UPDATE SET
+      expected_revision=excluded.expected_revision, revision=excluded.revision,
+      host=excluded.host, session=excluded.session, phase='completed', status='completed',
+      cut=excluded.cut, recoverable=0, error=NULL, handoff_id=excluded.handoff_id, updated=excluded.updated`,
+    binding.project, binding.task, requestId, expected, result.handoffId, binding.host, binding.session,
+    'completed', 'completed', cut, 0, null, result.handoffId, time)
+  }
+
+  /** Mark a handoff attempt as started; completed attempts are never overwritten. */
+  beginHandoffAttempt(binding: Binding, requestId: string, expected: string, cut = 0): void {
+    const request = identifier(requestId, 'request ID')
+    const time = now()
+    this.write(() => {
+      this.run(`INSERT INTO handoff_attempts(
+        project,task,request_id,expected_revision,revision,host,session,phase,status,cut,recoverable,
+        error,handoff_id,updated
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(project,task,request_id) DO UPDATE SET
+        expected_revision=excluded.expected_revision, host=excluded.host, session=excluded.session,
+        phase='started', status='pending', cut=MAX(handoff_attempts.cut, excluded.cut),
+        recoverable=1, error=NULL, updated=excluded.updated
+      WHERE handoff_attempts.status <> 'completed'`,
+      binding.project, binding.task, request, expected, null, binding.host, binding.session,
+      'started', 'pending', cut, 1, null, null, time)
+    })
+  }
+
+  /** Record a failed/aborted attempt without touching watermark, handoff or receipt. */
+  recordHandoffFailure(
+    binding: Binding, requestId: string, expected: string, cut: number, error: string, recoverable: boolean,
+  ): void {
+    const request = identifier(requestId, 'request ID')
+    const message = requiredText(error, 'handoff error', 2000)
+    if (!Number.isSafeInteger(cut) || cut < 0) throw new Error('handoff cutoff must be a non-negative integer')
+    const time = now()
+    this.write(() => {
+      this.run(`INSERT INTO handoff_attempts(
+        project,task,request_id,expected_revision,revision,host,session,phase,status,cut,recoverable,
+        error,handoff_id,updated
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(project,task,request_id) DO UPDATE SET
+        expected_revision=excluded.expected_revision, host=excluded.host, session=excluded.session,
+        phase='failed', status='failed', cut=MAX(handoff_attempts.cut, excluded.cut),
+        recoverable=excluded.recoverable, error=excluded.error, updated=excluded.updated
+      WHERE handoff_attempts.status <> 'completed'`,
+      binding.project, binding.task, request, expected, null, binding.host, binding.session,
+      'failed', 'failed', cut, recoverable ? 1 : 0, message, null, time)
+    })
+  }
+
+  handoffAttempt(binding: RelationScope, requestId: string) {
+    return this.one<{
+      request_id: string; expected_revision: string | null; revision: string | null; host: string; session: string
+      phase: string; status: string; cut: number; recoverable: number; error: string | null
+      handoff_id: string | null; updated: string
+    }>('SELECT * FROM handoff_attempts WHERE project=? AND task=? AND request_id=?',
+      binding.project, binding.task, requestId)
+  }
+
+  latestHandoffAttempt(binding: RelationScope) {
+    return this.one<{
+      request_id: string; expected_revision: string | null; revision: string | null; host: string; session: string
+      phase: string; status: string; cut: number; recoverable: number; error: string | null
+      handoff_id: string | null; updated: string
+    }>('SELECT * FROM handoff_attempts WHERE project=? AND task=? ORDER BY updated DESC, rowid DESC LIMIT 1',
+      binding.project, binding.task)
   }
 
   private reindexEvent(id: string) {
@@ -413,6 +598,95 @@ export class MemoryStore {
    * One resource query for both modes: identical scope, activity and
    * successor filters, with only the tutorial marker predicate toggled.
    */
+  /**
+   * Explicitly replace the semantic vectors for the given evidence IDs. All
+   * rows are validated before the transaction; any invalid, cross-task,
+   * withdrawn/superseded, derived, preview-only or tutorial evidence rejects
+   * the whole batch. The caller supplies vectors for `evidence.searchable`.
+   */
+  indexSemantic(
+    binding: Binding, evidenceIds: readonly string[], vectors: readonly number[][], signature: string,
+  ) {
+    const model = requiredText(signature, 'embedding signature', 240)
+    if (!Array.isArray(evidenceIds) || evidenceIds.length === 0 || evidenceIds.length > 64) {
+      throw new Error('Semantic indexing needs 1–64 evidence IDs')
+    }
+    if (!Array.isArray(vectors) || vectors.length !== evidenceIds.length) {
+      throw new Error('Semantic indexing needs one vector per evidence ID')
+    }
+    const unique = [...new Set(evidenceIds)]
+    if (unique.length !== evidenceIds.length) throw new Error('Semantic indexing IDs must be unique')
+    const prepared = evidenceIds.map((id, index) => {
+      const evidence = this.evidence(binding, id)
+      if (!evidence || evidence.derived || evidence.completeness === 'preview-only') {
+        throw new Error(`Semantic evidence is unavailable, derived, or preview-only: ${id}`)
+      }
+      if (evidence.type === 'resource') {
+        if (evidence.scope !== 'task') throw new Error(`Semantic evidence is not task-scoped: ${id}`)
+        if (evidence.state !== 'active') throw new Error(`Semantic evidence is ${evidence.state ?? 'unavailable'}: ${id}`)
+        if (isTutorial(evidence.event)) throw new Error(`Semantic evidence is a tutorial: ${id}`)
+      }
+      const vector = validateVector(vectors[index], `embedding for ${id}`)
+      return { id, vector, digest: sha256(evidence.searchable) }
+    })
+    const dimensions = prepared[0].vector.length
+    if (prepared.some(entry => entry.vector.length !== dimensions)) {
+      throw new Error('Semantic vectors must share the same dimensions')
+    }
+    return this.write(() => {
+      const time = now()
+      for (const entry of prepared) {
+        this.run('DELETE FROM embeddings WHERE project=? AND task=? AND evidence_id=? AND signature=?',
+          binding.project, binding.task, entry.id, model)
+        this.run(`INSERT INTO embeddings(evidence_id,project,task,signature,dimensions,digest,vector,created)
+          VALUES(?,?,?,?,?,?,?,?)`,
+        entry.id, binding.project, binding.task, model, dimensions, entry.digest,
+        vectorBlob(entry.vector), time)
+      }
+      return { signature: model, dimensions, indexed: prepared.length }
+    })
+  }
+
+  /** Cosine search over the explicit index; stale or invalid rows are skipped. */
+  semanticSearch(binding: Binding, queryVector: readonly number[], signature: string, limit: number) {
+    const model = requiredText(signature, 'embedding signature', 240)
+    const vector = validateVector(queryVector, 'query embedding')
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) {
+      throw new Error('Semantic limit must be an integer between 1 and 50')
+    }
+    const rows = this.all<{
+      evidence_id: string; dimensions: number; digest: string; vector: unknown
+    }>(`SELECT evidence_id,dimensions,digest,vector FROM embeddings
+         WHERE project=? AND task=? AND signature=? LIMIT 5000`,
+    binding.project, binding.task, model)
+    const hits: SemanticHit[] = []
+    for (const row of rows) {
+      if (row.dimensions !== vector.length) continue
+      const evidence = this.evidence(binding, row.evidence_id)
+      if (!evidence || evidence.derived || evidence.completeness === 'preview-only') continue
+      if (evidence.type === 'resource') {
+        if (evidence.scope !== 'task' || evidence.state !== 'active' || isTutorial(evidence.event)) continue
+      }
+      if (sha256(evidence.searchable) !== row.digest) continue
+      let stored: number[]
+      try {
+        stored = vectorFromBlob(row.vector)
+      } catch {
+        continue
+      }
+      if (stored.length !== vector.length) continue
+      const score = cosineSimilarity(vector, stored)
+      if (score <= 0) continue
+      hits.push({
+        evidenceId: row.evidence_id, type: evidence.type, score,
+        completeness: evidence.completeness, title: evidence.title ?? null,
+      })
+    }
+    hits.sort((left, right) => right.score - left.score
+      || (left.evidenceId < right.evidenceId ? -1 : left.evidenceId > right.evidenceId ? 1 : 0))
+    return { signature: model, dimensions: vector.length, results: hits.slice(0, limit) }
+  }
+
   private resourceHits(binding: Binding, literal: string, limit: number, tutorialOnly: boolean) {
     const tutorial = tutorialPredicate('r.body')
     return this.all<{ id: string; searchable: string }>(
@@ -484,6 +758,51 @@ export class MemoryStore {
       const withdrawnAt = now()
       this.run('UPDATE resources SET withdrawn_at=?,withdrawn_by=? WHERE id=?', withdrawnAt, withdrawnBy, id)
       return { evidenceId: id, withdrawnAt, withdrawnBy, alreadyWithdrawn: false }
+    })
+  }
+
+  /**
+   * Insert a reviewed legacy batch as ordinary task Resources plus one receipt
+   * in a single transaction. A retry of the same batch returns the original IDs
+   * without inserting again, even if the source files are gone.
+   */
+  importLegacyResources(
+    scope: RelationScope, items: readonly LegacyImportItem[], key: ReceiptKey, batchSha256: string,
+  ) {
+    if (items.length === 0) throw new Error('A legacy import needs at least one resource')
+    return this.write(() => {
+      const previous = this.receipt<{
+        batchSha256: string; projectId: string; taskId: string
+        resources: {
+          resourceId: string; label: string; sourceSha256: string; segmentSha256: string
+          startLine: number; endLine: number; eventStart: number | null; eventEnd: number | null
+          sourceSession: string | null; duplicateOf: string | null; created: string
+        }[]
+      }>(key)
+      if (previous) return { ...previous, alreadyImported: true }
+      this.task(scope.project, scope.task)
+      const resources = items.map(item => {
+        const label = requiredText(item.label, 'resource label', 240)
+        const body = requiredText(item.body, 'resource body', 16 * 1024 * 1024)
+        const writer = requiredText(item.writer, 'resource writer', 240)
+        const sourceSession = item.sourceSession === null
+          ? null : requiredText(item.sourceSession, 'source session', 256)
+        const sourceEvidenceId = requiredText(item.sourceEvidenceId, 'source evidence ID', 1024)
+        const saved = this.insertResource(scope.project, scope.task, label, body, {
+          parent: null, writer, sourceSession, sourceEvidenceId,
+          possibleDuplicateOf: this.findDuplicate(scope.project, scope.task, body) ?? null,
+        })
+        return {
+          resourceId: saved.evidenceId, label,
+          sourceSha256: item.sourceSha256, segmentSha256: item.segmentSha256,
+          startLine: item.startLine, endLine: item.endLine,
+          eventStart: item.eventStart, eventEnd: item.eventEnd,
+          sourceSession, duplicateOf: saved.possibleDuplicateOf, created: saved.created,
+        }
+      })
+      const result = { batchSha256, projectId: scope.project, taskId: scope.task, resources }
+      this.recordReceipt(key, result)
+      return { ...result, alreadyImported: false }
     })
   }
 
@@ -585,6 +904,817 @@ export class MemoryStore {
         id, proposal.id, proposal.scope, active, digest, proposal.body, requiredText(approver, 'approver'), now())
       this.run('INSERT INTO active_rules VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision', proposal.scope, id)
       return { revisionId: id, scope: proposal.scope }
+    })
+  }
+
+  /**
+   * Rule audit history: every approved revision with its proposal, parent and
+   * whether it is currently active. Bodies are returned so an operator can
+   * review and explicitly roll back to a known digest.
+   */
+  ruleHistory(scope: string) {
+    this.assertRuleScope(scope)
+    return this.all<{
+      id: string; scope: string; parent: string | null; body: string; digest: string
+      approver: string; approved_at: string; proposed_at: string; expected: string | null; active: number
+    }>(`SELECT r.id,r.scope,r.parent,r.body,r.digest,r.approver,r.approved_at,
+          p.created AS proposed_at,p.expected,
+          CASE WHEN a.revision=r.id THEN 1 ELSE 0 END AS active
+        FROM rule_revisions r JOIN rule_proposals p ON p.id=r.proposal
+        LEFT JOIN active_rules a ON a.scope=r.scope
+        WHERE r.scope=? ORDER BY r.approved_at DESC,r.rowid DESC LIMIT 100`, scope)
+  }
+
+  ruleRevision(id: string) {
+    return this.one<{
+      id: string; scope: string; parent: string | null; body: string; digest: string
+      approver: string; approved_at: string; proposal: string; expected: string | null
+    }>(`SELECT r.id,r.scope,r.parent,r.body,r.digest,r.approver,r.approved_at,r.proposal,p.expected
+         FROM rule_revisions r JOIN rule_proposals p ON p.id=r.proposal WHERE r.id=?`, id)
+  }
+
+  /**
+   * Explicit, audited rollback: copy an older revision body into a new approved
+   * revision whose parent is the current active revision. The expected active
+   * revision must match, so a concurrent approval cannot be overwritten.
+   */
+  rollbackRule(scope: string, revisionId: string, expectedActive: string | null, approver: string) {
+    this.assertRuleScope(scope)
+    const actor = requiredText(approver, 'approver', 240)
+    return this.write(() => {
+      const target = this.one<{ id: string; scope: string; body: string; digest: string }>(
+        'SELECT id,scope,body,digest FROM rule_revisions WHERE id=? AND scope=?', revisionId, scope)
+      if (!target) throw new Error('Unknown rule revision in this scope')
+      if (sha256(target.body) !== target.digest) throw new Error('Rule revision digest does not match its body')
+      const current = this.one<{ revision: string }>('SELECT revision FROM active_rules WHERE scope=?', scope)?.revision ?? null
+      if (current === revisionId) {
+        return { revisionId: current, scope, rolledBackTo: revisionId, previous: current, alreadyActive: true }
+      }
+      if (current !== expectedActive) {
+        throw new Error(`Rule rollback conflict; current active revision is ${current ?? 'none'}`)
+      }
+      const proposalId = randomUUID()
+      const revision = randomUUID()
+      const digest = sha256(target.body)
+      const time = now()
+      this.run('INSERT INTO rule_proposals VALUES(?,?,?,?,?,?,?)',
+        proposalId, scope, current, target.body, digest, null, time)
+      this.run('INSERT INTO rule_revisions VALUES(?,?,?,?,?,?,?,?)',
+        revision, proposalId, scope, current, digest, target.body, actor, time)
+      this.run('INSERT INTO active_rules VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision',
+        scope, revision)
+      return { revisionId: revision, scope, rolledBackTo: revisionId, previous: current, alreadyActive: false }
+    })
+  }
+
+  private assertRuleScope(scope: string): void {
+    if (scope !== 'global' && (!scope.startsWith('project:') || !this.one('SELECT id FROM projects WHERE id=?', scope.slice(8)))) {
+      throw new Error('Unknown rule scope')
+    }
+  }
+
+  /**
+   * Create one operator dispatch batch. Tasks must already exist in the
+   * project; this records intent/role/model only and never starts an agent.
+   * The dispatch_batches digest makes retries return the original batch.
+   */
+  createDispatches(project: string, requestId: string, items: readonly unknown[], actor: string) {
+    identifier(project, 'project ID')
+    if (!this.one('SELECT id FROM projects WHERE id=?', project)) throw new Error('Unknown project')
+    const request = identifier(requestId, 'request ID')
+    const source = requiredText(actor, 'dispatch source', 240)
+    if (!Array.isArray(items) || items.length === 0 || items.length > 16) {
+      throw new Error('A dispatch batch needs 1–16 items')
+    }
+    const prepared = items.map(validateDispatchInput)
+    for (const item of prepared) this.task(project, item.task)
+    const digest = sha256(canonical(prepared))
+    return this.write(() => {
+      const previous = this.one<{ digest: string; result: string }>(
+        'SELECT digest,result FROM dispatch_batches WHERE project=? AND request_id=?', project, request)
+      if (previous) {
+        if (previous.digest !== digest) throw new Error('Request ID was already used with different dispatches')
+        return { ...JSON.parse(previous.result), alreadyCreated: true }
+      }
+      const batchId = 'dispatch-batch:' + randomUUID()
+      const time = now()
+      const dispatches = prepared.map(item => {
+        const id = 'dispatch:' + randomUUID()
+        this.run(`INSERT INTO task_dispatches(
+          id,project,task,batch_id,role,model,fallback_model,status,source,summary,error,parent,created,updated
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        id, project, item.task, batchId, item.role, item.model, item.fallbackModel ?? null,
+        'queued', source, null, null, item.parent ?? null, time, time)
+        return {
+          dispatchId: id, task: item.task, role: item.role, model: item.model,
+          fallbackModel: item.fallbackModel ?? null, status: 'queued', source, created: time,
+        }
+      })
+      const result = { project, requestId: request, batchId, dispatches }
+      this.run('INSERT INTO dispatch_batches(project,request_id,digest,result,created) VALUES(?,?,?,?,?)',
+        project, request, digest, canonical(result), time)
+      return { ...result, alreadyCreated: false }
+    })
+  }
+
+  listDispatches(
+    project: string,
+    options: { task?: string; batchId?: string; status?: string; limit?: number; offset?: number } = {},
+  ) {
+    identifier(project, 'project ID')
+    if (!this.one('SELECT id FROM projects WHERE id=?', project)) throw new Error('Unknown project')
+    const limit = options.limit ?? 50
+    const offset = options.offset ?? 0
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw new Error('limit must be 1–200')
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('offset must be a non-negative integer')
+    const clauses = ['project=?']
+    const parameters: SqlValue[] = [project]
+    if (options.task !== undefined) {
+      this.task(project, options.task)
+      clauses.push('task=?')
+      parameters.push(options.task)
+    }
+    if (options.batchId !== undefined) {
+      clauses.push('batch_id=?')
+      parameters.push(requiredText(options.batchId, 'batch ID', 200))
+    }
+    if (options.status !== undefined && options.status !== 'all') {
+      if (!['queued', 'running', 'completed', 'failed', 'cancelled'].includes(options.status)) {
+        throw new Error('Dispatch status must be queued, running, completed, failed, cancelled, or all')
+      }
+      clauses.push('status=?')
+      parameters.push(options.status)
+    }
+    const where = clauses.join(' AND ')
+    const total = this.one<{ count: number }>(`SELECT count(*) AS count FROM task_dispatches WHERE ${where}`, ...parameters)?.count ?? 0
+    const rows = this.all<DispatchRow>(
+      `SELECT * FROM task_dispatches WHERE ${where} ORDER BY created DESC,rowid DESC LIMIT ? OFFSET ?`,
+      ...parameters, limit, offset)
+    const summaryRows = this.all<{ status: string; count: number }>(
+      `SELECT status,count(*) AS count FROM task_dispatches WHERE ${where} GROUP BY status`, ...parameters)
+    const summary: Record<string, number> = { queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0 }
+    for (const row of summaryRows) summary[row.status] = row.count
+    return { items: rows, summary, offset, limit, total, next: offset + rows.length < total ? offset + rows.length : null }
+  }
+
+  updateDispatch(
+    project: string, dispatchId: string, expectedStatus: string, status: string,
+    summary: string | null = null, error: string | null = null,
+  ) {
+    const allowed: Record<string, readonly string[]> = {
+      queued: ['running', 'failed', 'cancelled'],
+      running: ['completed', 'failed', 'cancelled'],
+      failed: ['queued', 'running', 'cancelled'],
+      completed: [], cancelled: [],
+    }
+    const row = this.one<DispatchRow>('SELECT * FROM task_dispatches WHERE id=? AND project=?', dispatchId, project)
+    if (!row) throw new Error('Unknown dispatch in this project')
+    if (row.status === status) return { ...row, alreadyAtStatus: true }
+    if (row.status !== expectedStatus) {
+      throw new Error(`Invalid dispatch transition ${expectedStatus} → ${status}; current status is ${row.status}`)
+    }
+    if (!(allowed[row.status] ?? []).includes(status)) throw new Error(`Invalid dispatch transition ${expectedStatus} → ${status}`)
+    const summaryText = summary === null ? null : requiredText(summary, 'dispatch summary', 1000)
+    const errorText = error === null ? null : requiredText(error, 'dispatch error', 2000)
+    return this.write(() => {
+      const result = this.database.prepare(`UPDATE task_dispatches SET status=?,summary=?,error=?,updated=?
+        WHERE id=? AND project=? AND status=?`).run(
+        status, summaryText, errorText, now(), dispatchId, project, expectedStatus)
+      if (Number(result.changes) !== 1) throw new Error('Dispatch status changed concurrently')
+      return { ...this.one<DispatchRow>('SELECT * FROM task_dispatches WHERE id=?', dispatchId)!, alreadyAtStatus: false }
+    })
+  }
+
+  switchDispatchModel(project: string, dispatchId: string, model: string, role?: string | null) {
+    const row = this.one<DispatchRow>('SELECT * FROM task_dispatches WHERE id=? AND project=?', dispatchId, project)
+    if (!row) throw new Error('Unknown dispatch in this project')
+    if (row.status === 'completed' || row.status === 'cancelled') throw new Error('Completed or cancelled dispatch cannot switch model')
+    return this.write(() => {
+      this.run('UPDATE task_dispatches SET model=?,role=?,updated=? WHERE id=? AND project=?',
+        requiredText(model, 'dispatch model', 160), role === undefined || role === null ? row.role : requiredText(role, 'dispatch role', 120),
+        now(), dispatchId, project)
+      return this.one<DispatchRow>('SELECT * FROM task_dispatches WHERE id=?', dispatchId)
+    })
+  }
+
+  applyDispatchFallback(project: string, dispatchId: string) {
+    const row = this.one<DispatchRow>('SELECT * FROM task_dispatches WHERE id=? AND project=?', dispatchId, project)
+    if (!row) throw new Error('Unknown dispatch in this project')
+    if (row.status !== 'failed') throw new Error('Fallback is only available for a failed dispatch')
+    if (row.fallback_model === null) throw new Error('This dispatch has no fallback model')
+    return this.write(() => {
+      this.run(`UPDATE task_dispatches SET model=?,fallback_model=NULL,status='queued',error=NULL,updated=?
+        WHERE id=? AND project=? AND status='failed'`, row.fallback_model, now(), dispatchId, project)
+      return { ...this.one<DispatchRow>('SELECT * FROM task_dispatches WHERE id=?', dispatchId)!, usedFallback: true }
+    })
+  }
+
+  /**
+   * Resolve one relation endpoint inside the bound task. Project-shared
+   * resources and resources of another task are deliberately unavailable:
+   * visible in recall_read does not make them valid relation endpoints.
+   */
+  private relationEndpoint(scope: RelationScope, id: string): RelationEndpoint {
+    if (id.startsWith('resource:')) {
+      const row = this.one<ResourceRow & { has_successor: number }>(
+        `SELECT r.*, EXISTS(SELECT 1 FROM resources c WHERE c.parent=r.id) AS has_successor
+           FROM resources r WHERE r.id=? AND r.project=? AND r.task=?`, id, scope.project, scope.task)
+      if (!row) {
+        return { evidenceId: id, kind: 'resource', type: 'resource', title: null, available: false, reason: 'unavailable' }
+      }
+      const reason = row.withdrawn_at !== null ? 'withdrawn'
+        : row.has_successor === 1 ? 'superseded'
+          : isTutorial(row.body) ? 'tutorial' : null
+      return {
+        evidenceId: id, kind: 'resource', type: 'resource', title: row.label, texts: [row.body],
+        available: reason === null, reason,
+      }
+    }
+    if (id.startsWith('revision:')) {
+      const row = this.one<RevisionRow>('SELECT * FROM revisions WHERE id=? AND project=? AND task=?',
+        id.slice('revision:'.length), scope.project, scope.task)
+      return row
+        ? {
+            evidenceId: id, kind: 'draft', type: 'draft/revision', title: null,
+            texts: draftCitationTexts(row.body), available: true, reason: null,
+          }
+        : { evidenceId: id, kind: 'draft', type: 'draft/revision', title: null, available: false, reason: 'unavailable' }
+    }
+    const row = this.one<EvidenceRow>(`SELECT e.* FROM events e JOIN bindings b USING(host,session)
+      WHERE e.id=? AND b.project=? AND b.task=?`, id, scope.project, scope.task)
+    if (!row) {
+      return { evidenceId: id, kind: 'unknown', type: 'unknown', title: null, available: false, reason: 'unavailable' }
+    }
+    // recall_read returns the external original when one exists, so the quote
+    // must match those bytes instead of the inline preview.
+    const originalUnavailable = row.completeness === 'external-original' && row.original === null
+    const reason = !readableTypes.has(row.type) ? 'unreadable'
+      : row.searchable === '' ? 'derived'
+        : row.completeness === 'preview-only' ? 'preview-only'
+          : originalUnavailable ? 'original-unavailable' : null
+    const texts = row.original !== null ? [row.original] : [row.body]
+    return {
+      evidenceId: id, kind: 'event', type: row.type, title: null, texts,
+      available: reason === null, reason,
+    }
+  }
+
+  private requireRelationEvidence(scope: RelationScope, id: string, role: string): RelationEndpoint {
+    const endpoint = this.relationEndpoint(scope, id)
+    if (!endpoint.available || endpoint.texts === undefined) {
+      throw new Error(`Relation ${role} is ${endpoint.reason ?? 'unavailable'}: ${id}`)
+    }
+    return endpoint
+  }
+
+  private checkRelationEvidence(scope: RelationScope, proposal: RelationProposal): void {
+    this.requireRelationEvidence(scope, proposal.source, 'endpoint')
+    this.requireRelationEvidence(scope, proposal.target, 'endpoint')
+    for (const citation of proposal.citations) {
+      const evidence = this.requireRelationEvidence(scope, citation.evidenceId, 'citation')
+      if (!evidence.texts!.some(text => text.includes(citation.quote))) {
+        throw new Error(`Relation citation quote was not found in the source text: ${citation.evidenceId}`)
+      }
+    }
+  }
+
+  private relationEndpointView(scope: RelationScope, id: string) {
+    return this.relationEndpointMeta(scope, id)
+  }
+
+  /**
+   * Metadata-only availability check. Expansion and listings must never pull a
+   * resource body (up to 16 MiB) into JS: the tutorial marker is checked in SQL
+   * and only the label is selected. Bodies are loaded for proposal/approval
+   * citation verification, where the exact text is required.
+   */
+  private relationEndpointMeta(scope: RelationScope, id: string): RelationEndpoint {
+    if (id.startsWith('resource:')) {
+      const tutorial = tutorialPredicate('r.body')
+      const row = this.one<{
+        label: string; withdrawn_at: string | null; has_successor: number; tutorial: number
+      }>(
+        `SELECT r.label,r.withdrawn_at,
+                EXISTS(SELECT 1 FROM resources c WHERE c.parent=r.id) AS has_successor,
+                ${tutorial.sql} AS tutorial
+           FROM resources r WHERE r.id=? AND r.project=? AND r.task=?`,
+        ...tutorial.parameters, id, scope.project, scope.task)
+      if (!row) {
+        return { evidenceId: id, kind: 'resource', type: 'resource', title: null, available: false, reason: 'unavailable' }
+      }
+      const reason = row.withdrawn_at !== null ? 'withdrawn'
+        : row.has_successor === 1 ? 'superseded'
+          : row.tutorial === 1 ? 'tutorial' : null
+      return {
+        evidenceId: id, kind: 'resource', type: 'resource', title: row.label, available: reason === null, reason,
+      }
+    }
+    if (id.startsWith('revision:')) {
+      const row = this.one<{ id: string }>('SELECT id FROM revisions WHERE id=? AND project=? AND task=?',
+        id.slice('revision:'.length), scope.project, scope.task)
+      return row
+        ? { evidenceId: id, kind: 'draft', type: 'draft/revision', title: null, available: true, reason: null }
+        : { evidenceId: id, kind: 'draft', type: 'draft/revision', title: null, available: false, reason: 'unavailable' }
+    }
+    const row = this.one<{
+      type: string; searchable: string; completeness: Evidence['completeness']; has_original: number
+    }>(`SELECT e.type,e.searchable,e.completeness,(e.original IS NOT NULL) AS has_original
+         FROM events e JOIN bindings b USING(host,session)
+        WHERE e.id=? AND b.project=? AND b.task=?`, id, scope.project, scope.task)
+    if (!row) {
+      return { evidenceId: id, kind: 'unknown', type: 'unknown', title: null, available: false, reason: 'unavailable' }
+    }
+    const reason = !readableTypes.has(row.type) ? 'unreadable'
+      : row.searchable === '' ? 'derived'
+        : row.completeness === 'preview-only' ? 'preview-only'
+          : row.completeness === 'external-original' && row.has_original === 0 ? 'original-unavailable' : null
+    return {
+      evidenceId: id, kind: 'event', type: row.type, title: null, available: reason === null, reason,
+    }
+  }
+
+  private relationView(scope: RelationScope, row: RelationRow) {
+    return {
+      relationId: row.id, batchId: row.batch_id, type: row.type,
+      source: this.relationEndpointView(scope, row.source_id),
+      target: this.relationEndpointView(scope, row.target_id),
+      reason: row.reason, citations: JSON.parse(row.citations) as RelationCitation[],
+      status: row.status, summary: row.summary,
+      proposer: row.proposer, sourceSession: row.source_session, created: row.created,
+      approver: row.approver, approvedAt: row.approved_at,
+      rejectedBy: row.rejected_by, rejectedAt: row.rejected_at, rejectReason: row.reject_reason,
+      withdrawnBy: row.withdrawn_by, withdrawnAt: row.withdrawn_at,
+    }
+  }
+
+  private relationTargets(scope: RelationScope, target: RelationTarget): RelationRow[] {
+    if (target.batchId !== undefined) {
+      const batchId = requiredText(target.batchId, 'batch ID', 200)
+      const rows = this.all<RelationRow>(
+        'SELECT * FROM relations WHERE project=? AND task=? AND batch_id=? ORDER BY rowid',
+        scope.project, scope.task, batchId)
+      if (rows.length === 0) throw new Error('No relations match that batch in this task')
+      return rows
+    }
+    if (!Array.isArray(target.ids) || target.ids.length === 0) {
+      throw new Error('Expected a batch ID or a relation ID list')
+    }
+    if (target.ids.length > relationLimits.targetsPerAction) {
+      throw new Error(`At most ${relationLimits.targetsPerAction} relations can be changed at once`)
+    }
+    return [...new Set(target.ids.map(id => requiredText(id, 'relation ID', 200)))].map(id => {
+      const row = this.one<RelationRow>(
+        'SELECT * FROM relations WHERE id=? AND project=? AND task=?', id, scope.project, scope.task)
+      if (!row) throw new Error(`Unknown relation in this project/task: ${id}`)
+      return row
+    })
+  }
+
+  private relationChangeRows(scope: RelationScope, rows: RelationRow[]) {
+    const batches = [...new Set(rows.map(row => row.batch_id))]
+    const batch = this.all<{ id: string; summary: string }>(
+      `SELECT id,summary FROM relations WHERE project=? AND task=? AND batch_id IN (${batches.map(() => '?').join(',')})`,
+      scope.project, scope.task, ...batches)
+    return {
+      relations: rows.map(row => this.relationView(scope, row)),
+      batchId: batches.length === 1 ? batches[0] : null,
+      batchSummary: relationBatchSummary(batch.map(row => ({ relationId: row.id, summary: row.summary }))),
+    }
+  }
+
+  /**
+   * Persist a small batch of AI proposals. Zero proposals is valid. An active
+   * or pending duplicate returns the existing row instead of creating an edge,
+   * and the request receipt makes a retry return the original response.
+   */
+  proposeRelations(
+    scope: RelationScope, requestId: string, proposals: readonly unknown[],
+    options: { proposer: string; sourceSession?: string | null },
+  ) {
+    this.task(scope.project, scope.task)
+    const request = identifier(requestId, 'request ID')
+    const proposer = requiredText(options.proposer, 'proposer', 240)
+    const sourceSession = options.sourceSession == null
+      ? null : requiredText(options.sourceSession, 'source session', 256)
+    if (!Array.isArray(proposals) || proposals.length > relationLimits.proposalsPerRequest) {
+      throw new Error(`Expected at most ${relationLimits.proposalsPerRequest} relation proposals`)
+    }
+    const prepared = proposals.map(validateRelationProposal)
+    const key: ReceiptKey = {
+      binding: scope, operation: 'relation-propose', requestId: request, input: { proposals: prepared },
+    }
+    return this.write(() => {
+      const previous = this.receipt<{
+        batchId: string | null
+        relations: {
+          relationId: string; batchId: string; status: RelationStatus
+          duplicate: boolean; previouslyRejected: boolean
+        }[]
+      }>(key)
+      if (previous) return previous
+      const batchId = prepared.length === 0 ? null : 'batch:' + randomUUID()
+      const relations: {
+        relationId: string; batchId: string; status: RelationStatus
+        duplicate: boolean; previouslyRejected: boolean
+      }[] = []
+      for (const proposal of prepared) {
+        const summary = relationSummary({ project: scope.project, task: scope.task, ...proposal })
+        const existing = this.one<RelationRow>(
+          `SELECT * FROM relations WHERE project=? AND task=? AND type=? AND source_id=? AND target_id=?
+             AND status IN ('pending','active')`,
+          scope.project, scope.task, proposal.type, proposal.source, proposal.target)
+        if (existing) {
+          relations.push({
+            relationId: existing.id, batchId: existing.batch_id, status: existing.status,
+            duplicate: true, previouslyRejected: false,
+          })
+          continue
+        }
+        // An exact rejected decision is reused instead of re-entering the queue.
+        const rejected = this.one<RelationRow>(
+          `SELECT * FROM relations WHERE project=? AND task=? AND type=? AND source_id=? AND target_id=?
+             AND summary=? AND status='rejected' ORDER BY rowid DESC LIMIT 1`,
+          scope.project, scope.task, proposal.type, proposal.source, proposal.target, summary)
+        if (rejected) {
+          relations.push({
+            relationId: rejected.id, batchId: rejected.batch_id, status: 'rejected',
+            duplicate: true, previouslyRejected: true,
+          })
+          continue
+        }
+        this.checkRelationEvidence(scope, proposal)
+        const id = 'relation:' + randomUUID()
+        this.run(`INSERT INTO relations(
+          id,batch_id,project,task,type,source_id,target_id,reason,citations,summary,status,
+          proposer,source_session,created
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        id, batchId!, scope.project, scope.task, proposal.type, proposal.source, proposal.target,
+        proposal.reason, canonical(proposal.citations), summary,
+        'pending', proposer, sourceSession, now())
+        relations.push({
+          relationId: id, batchId: batchId!, status: 'pending', duplicate: false, previouslyRejected: false,
+        })
+      }
+      const result = {
+        batchId: relations.some(relation => !relation.duplicate) ? batchId : null,
+        relations,
+      }
+      this.recordReceipt(key, result)
+      return result
+    })
+  }
+
+  /** Pending proposals for operator review, newest first, with their quotes. */
+  relations(
+    scope: RelationScope,
+    options: { status?: RelationStatus | 'all'; batchId?: string; limit?: number; offset?: number } = {},
+  ) {
+    this.task(scope.project, scope.task)
+    const status = options.status ?? 'pending'
+    if (status !== 'all' && !(relationStatuses as readonly string[]).includes(status)) {
+      throw new Error(`Relation status must be one of: ${[...relationStatuses, 'all'].join(', ')}`)
+    }
+    const limit = options.limit ?? 50
+    const offset = options.offset ?? 0
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      throw new Error('limit must be an integer between 1 and 200')
+    }
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('offset must be a non-negative integer')
+    const clauses = ['project=?', 'task=?']
+    const parameters: SqlValue[] = [scope.project, scope.task]
+    if (status !== 'all') {
+      clauses.push('status=?')
+      parameters.push(status)
+    }
+    const batchId = options.batchId === undefined ? null : requiredText(options.batchId, 'batch ID', 200)
+    if (batchId !== null) {
+      clauses.push('batch_id=?')
+      parameters.push(batchId)
+    }
+    const where = clauses.join(' AND ')
+    const total = this.one<{ count: number }>(
+      `SELECT count(*) AS count FROM relations WHERE ${where}`, ...parameters)?.count ?? 0
+    const rows = this.all<RelationRow>(
+      `SELECT * FROM relations WHERE ${where} ORDER BY created DESC, rowid DESC LIMIT ? OFFSET ?`,
+      ...parameters, limit, offset)
+    return {
+      items: rows.map(row => this.relationView(scope, row)),
+      offset, limit, total, next: offset + rows.length < total ? offset + rows.length : null,
+      batchId,
+      batchSummary: batchId === null ? null : this.batchSummary(scope, batchId),
+    }
+  }
+
+  private batchSummary(scope: RelationScope, batchId: string): string | null {
+    const rows = this.all<{ id: string; summary: string }>(
+      'SELECT id,summary FROM relations WHERE project=? AND task=? AND batch_id=?',
+      scope.project, scope.task, batchId)
+    return rows.length === 0 ? null
+      : relationBatchSummary(rows.map(row => ({ relationId: row.id, summary: row.summary })))
+  }
+
+  /** Active approved edges touching one node, deterministic and capped for inspection. */
+  private relationEdges(scope: RelationScope, node: string, types: readonly RelationType[], fetch: number) {
+    const placeholders = types.map(() => '?').join(',')
+    return this.all<RelationRow>(
+      `SELECT * FROM relations
+        WHERE project=? AND task=? AND status='active' AND type IN (${placeholders})
+          AND (source_id=? OR target_id=?)
+        ORDER BY CASE type
+          WHEN 'implements' THEN 0 WHEN 'derived_from' THEN 1
+          WHEN 'contradicts' THEN 2 ELSE 3 END, id
+        LIMIT ?`,
+      scope.project, scope.task, ...types, node, node, fetch)
+  }
+
+  /**
+   * One legal traversal from `node`. Both endpoints and every supporting
+   * citation must still be valid in this task; otherwise the edge drops out
+   * instead of becoming a transit through stale evidence.
+   */
+  private expandCandidate(
+    scope: RelationScope, node: string, edge: RelationRow, hop: number, parent: readonly RelationHop[],
+  ): ExpandCandidate | null {
+    const forward = edge.source_id === node
+    const target = forward ? edge.target_id : edge.source_id
+    const destination = this.relationEndpointMeta(scope, target)
+    if (!destination.available) return null
+    const citations = JSON.parse(edge.citations) as RelationCitation[]
+    for (const citation of citations) {
+      if (!this.relationEndpointMeta(scope, citation.evidenceId).available) return null
+    }
+    const direction = forward ? 'forward' as const : 'reverse' as const
+    // Refs stay bounded: proposals carry 1–3 citations and import enforces it.
+    const refs = citations.slice(0, relationLimits.citationsPerRelation)
+      .map(citation => ({ evidenceId: citation.evidenceId, quote: citation.quote }))
+    return {
+      target, type: destination.type, title: destination.title, hop,
+      conflict: edge.type === 'contradicts',
+      path: [...parent, {
+        relationId: edge.id, type: edge.type, direction, reason: edge.reason, evidenceId: target, refs,
+      }],
+    }
+  }
+
+  /**
+   * Bounded breadth-first expansion over approved edges of one task.
+   *
+   * A legal start with no neighbours returns an empty list; an unavailable or
+   * foreign start reports the same "unavailable" error regardless of cause.
+   * Conflict edges are returned as terminal hints and never traversed. The
+   * response is trimmed by whole candidates to stay inside 8 KiB of UTF-8 JSON.
+   */
+  expand(
+    scope: RelationScope, seed: string,
+    options: { maxDepth?: number; limit?: number; relationTypes?: readonly RelationType[] } = {},
+  ) {
+    this.task(scope.project, scope.task)
+    const seedId = requiredText(seed, 'evidence ID', 1024)
+    const maxDepth = options.maxDepth ?? expandLimits.defaultDepth
+    if (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || maxDepth > expandLimits.maxDepth) {
+      throw new Error(`maxDepth must be an integer between 1 and ${expandLimits.maxDepth}`)
+    }
+    const limit = options.limit ?? expandLimits.defaultLimit
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > expandLimits.maxLimit) {
+      throw new Error(`limit must be an integer between 1 and ${expandLimits.maxLimit}`)
+    }
+    let types: RelationType[]
+    if (options.relationTypes === undefined) {
+      types = [...relationTypes]
+    } else {
+      if (!Array.isArray(options.relationTypes) || options.relationTypes.length === 0
+          || options.relationTypes.length > relationTypes.length) {
+        throw new Error(`relationTypes must contain 1–${relationTypes.length} relation types`)
+      }
+      for (const type of options.relationTypes) {
+        if (!(relationTypes as readonly string[]).includes(type)) {
+          throw new Error(`Relation type must be one of: ${relationTypes.join(', ')}`)
+        }
+      }
+      types = [...new Set(options.relationTypes)]
+    }
+    return this.transaction('BEGIN', () => {
+      const seedEvidence = this.relationEndpointMeta(scope, seedId)
+      if (!seedEvidence.available) throw new Error('Start evidence is unavailable in this task')
+      const results: ExpandCandidate[] = []
+      const paths = new Map<string, RelationHop[]>([[seedId, []]])
+      const visited = new Set([seedId])
+      let frontier = [seedId]
+      let inspected = 0
+      let exploredDepth = 0
+      let truncated = false
+      let truncationReason: 'limit' | 'edge-budget' | undefined
+      const mark = (reason: 'limit' | 'edge-budget') => {
+        truncated = true
+        if (truncationReason !== 'edge-budget') truncationReason = reason
+      }
+      for (let hop = 1; hop <= maxDepth && results.length < limit; hop++) {
+        const candidates = new Map<string, ExpandCandidate>()
+        let exhausted = false
+        for (const node of frontier) {
+          const edges = this.relationEdges(scope, node, types, expandLimits.edgesPerNode + 1)
+          if (edges.length > expandLimits.edgesPerNode) mark('edge-budget')
+          for (const edge of edges.slice(0, expandLimits.edgesPerNode)) {
+            if (inspected >= expandLimits.maxEdges) {
+              mark('edge-budget')
+              exhausted = true
+              break
+            }
+            inspected++
+            const candidate = this.expandCandidate(scope, node, edge, hop, paths.get(node) ?? [])
+            if (candidate === null || candidate.target === seedId || visited.has(candidate.target)) continue
+            const previous = candidates.get(candidate.target)
+            if (previous === undefined || compareExpandCandidates(candidate, previous) < 0) {
+              candidates.set(candidate.target, candidate)
+            }
+          }
+          if (exhausted) break
+        }
+        const ordered = [...candidates.values()].sort(compareExpandCandidates)
+        const accepted: ExpandCandidate[] = []
+        for (const candidate of ordered) {
+          if (results.length >= limit) {
+            mark('limit')
+            break
+          }
+          results.push(candidate)
+          accepted.push(candidate)
+          visited.add(candidate.target)
+          paths.set(candidate.target, candidate.path)
+        }
+        exploredDepth = hop
+        if (exhausted) break
+        frontier = accepted.filter(candidate => !candidate.conflict).map(candidate => candidate.target)
+        if (frontier.length === 0) break
+      }
+      // Filling the limit exactly at one layer while a further allowed layer
+      // still had expandable nodes means that layer was not explored.
+      if (results.length >= limit && exploredDepth < maxDepth && frontier.length > 0) mark('limit')
+      const response: Record<string, unknown> = {
+        seed: seedId, maxDepth, limit, relationTypes: types,
+        exploredDepth, inspectedEdges: inspected,
+        results: results.map(candidate => ({
+          evidenceId: candidate.target, type: candidate.type,
+          ...candidate.title === null ? {} : { title: candidate.title },
+          hop: candidate.hop, conflict: candidate.conflict, path: candidate.path,
+        })),
+        truncated,
+        ...truncationReason === undefined ? {} : { truncationReason },
+      }
+      let dropped = 0
+      const size = () => Buffer.byteLength(JSON.stringify(response))
+      for (;;) {
+        if (dropped > 0) response.dropped = dropped
+        if (size() <= expandLimits.responseBytes || (response.results as unknown[]).length === 0) break
+        ;(response.results as unknown[]).pop()
+        dropped++
+        response.truncated = true
+        response.truncationReason = 'byte-budget'
+      }
+      if (dropped > 0) {
+        response.dropped = dropped
+        response.truncated = true
+        response.truncationReason = 'byte-budget'
+      }
+      return response
+    })
+  }
+
+  /**
+   * Read exactly what an operator would approve: the selected rows, their
+   * quotes and a digest that the approve/reject command must present back.
+   */
+  reviewRelations(scope: RelationScope, target: RelationTarget) {
+    this.task(scope.project, scope.task)
+    return this.transaction('BEGIN', () => {
+      const rows = this.relationTargets(scope, target)
+      const batches = [...new Set(rows.map(row => row.batch_id))]
+      return {
+        project: scope.project, task: scope.task,
+        batchId: batches.length === 1 ? batches[0] : null,
+        relationIds: rows.map(row => row.id),
+        relations: rows.map(row => this.relationView(scope, row)),
+        batchSummary: relationBatchSummary(rows.map(row => ({ relationId: row.id, summary: row.summary }))),
+        reviewDigest: relationReviewDigest({
+          project: scope.project, task: scope.task, target,
+          rows: rows.map(row => ({ relationId: row.id, summary: row.summary })),
+        }),
+      }
+    })
+  }
+
+  /**
+   * Approve a batch or an explicit list atomically. Every row is revalidated
+   * inside the write transaction: the review digest, the row summary, the
+   * endpoints and the citation bytes must all still match. A withdrawn
+   * endpoint, a replaced row or a changed quote stops the whole batch and
+   * nothing becomes active.
+   */
+  approveRelations(
+    scope: RelationScope, target: RelationTarget, options: { approver: string; reviewDigest: string },
+  ) {
+    const actor = requiredText(options.approver, 'approver', 240)
+    const expected = requiredText(options.reviewDigest, 'review digest', 200)
+    return this.write(() => {
+      const rows = this.relationTargets(scope, target)
+      const digest = relationReviewDigest({
+        project: scope.project, task: scope.task, target,
+        rows: rows.map(row => ({ relationId: row.id, summary: row.summary })),
+      })
+      if (digest !== expected) throw new Error('Relation review digest does not match; run relation-review again')
+      if (rows.every(row => row.status === 'active')) {
+        return { ...this.relationChangeRows(scope, rows), alreadyActive: true }
+      }
+      const blocked = rows.find(row => row.status !== 'pending')
+      if (blocked) {
+        throw new Error(`Relation ${blocked.id} is ${blocked.status}; only pending relations can be approved`)
+      }
+      for (const row of rows) {
+        const proposal: RelationProposal = {
+          source: row.source_id, target: row.target_id, type: row.type,
+          reason: row.reason, citations: JSON.parse(row.citations) as RelationCitation[],
+        }
+        if (relationSummary({ project: scope.project, task: scope.task, ...proposal }) !== row.summary) {
+          throw new Error(`Relation ${row.id} summary changed; re-propose it`)
+        }
+        this.checkRelationEvidence(scope, proposal)
+      }
+      const time = now()
+      for (const row of rows) {
+        this.run("UPDATE relations SET status='active',approver=?,approved_at=? WHERE id=?", actor, time, row.id)
+      }
+      return {
+        ...this.relationChangeRows(scope, rows.map(row => ({
+          ...row, status: 'active' as const, approver: actor, approved_at: time,
+        }))),
+        alreadyActive: false,
+      }
+    })
+  }
+
+  /**
+   * Reject a batch or an explicit list. Stale candidates stay rejectable on
+   * purpose: a decision must be recordable even after an endpoint changed.
+   * The review digest still proves the operator reviewed these exact rows.
+   */
+  rejectRelations(
+    scope: RelationScope, target: RelationTarget,
+    options: { actor: string; reason?: string | null; reviewDigest: string },
+  ) {
+    const actor = requiredText(options.actor, 'operator', 240)
+    const expected = requiredText(options.reviewDigest, 'review digest', 200)
+    const reason = options.reason == null ? null : requiredText(options.reason, 'reject reason', 1000)
+    return this.write(() => {
+      const rows = this.relationTargets(scope, target)
+      const digest = relationReviewDigest({
+        project: scope.project, task: scope.task, target,
+        rows: rows.map(row => ({ relationId: row.id, summary: row.summary })),
+      })
+      if (digest !== expected) throw new Error('Relation review digest does not match; run relation-review again')
+      if (rows.every(row => row.status === 'rejected')) {
+        return { ...this.relationChangeRows(scope, rows), alreadyRejected: true }
+      }
+      const blocked = rows.find(row => row.status !== 'pending')
+      if (blocked) {
+        throw new Error(`Relation ${blocked.id} is ${blocked.status}; only pending relations can be rejected`)
+      }
+      const time = now()
+      for (const row of rows) {
+        this.run("UPDATE relations SET status='rejected',rejected_by=?,rejected_at=?,reject_reason=? WHERE id=?",
+          actor, time, reason, row.id)
+      }
+      return {
+        ...this.relationChangeRows(scope, rows.map(row => ({
+          ...row, status: 'rejected' as const, rejected_by: actor, rejected_at: time, reject_reason: reason,
+        }))),
+        alreadyRejected: false,
+      }
+    })
+  }
+
+  /** Withdraw an active relation; the row and its audit trail stay in place. */
+  withdrawRelation(scope: RelationScope, relationId: string, actor: string) {
+    const id = requiredText(relationId, 'relation ID', 200)
+    const withdrawnBy = requiredText(actor, 'operator', 240)
+    return this.write(() => {
+      const row = this.one<RelationRow>(
+        'SELECT * FROM relations WHERE id=? AND project=? AND task=?', id, scope.project, scope.task)
+      if (!row) throw new Error('Unknown relation in this project/task')
+      if (row.status === 'withdrawn') {
+        return { relation: this.relationView(scope, row), alreadyWithdrawn: true }
+      }
+      if (row.status !== 'active') {
+        throw new Error(`Relation is ${row.status}; only active relations can be withdrawn`)
+      }
+      const time = now()
+      this.run("UPDATE relations SET status='withdrawn',withdrawn_by=?,withdrawn_at=? WHERE id=?",
+        withdrawnBy, time, id)
+      return {
+        relation: this.relationView(scope, {
+          ...row, status: 'withdrawn', withdrawn_by: withdrawnBy, withdrawn_at: time,
+        }),
+        alreadyWithdrawn: false,
+      }
     })
   }
 }
