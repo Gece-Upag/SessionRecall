@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, realpathSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { pathToFileURL } from 'node:url'
 import {
   canonical, eventTypesForSourceType, identifier, normalizeResourceText, readableTypes, requiredText, sha256, validateDraft,
   type Binding, type Draft, type Evidence,
@@ -69,6 +70,68 @@ interface ExpandCandidate {
 
 export const defaultDirectory = () => process.env.SESSIONRECALL_DATA_DIR ?? join(homedir(), '.sessionrecall')
 const now = () => new Date().toISOString()
+
+/** Dev/inode snapshot: a replacement at the same path changes this identity. */
+export interface StoreFileIdentity {
+  dev: bigint
+  ino: bigint
+}
+
+export function storeFileIdentity(path: string): StoreFileIdentity {
+  const stats = statSync(path, { bigint: true })
+  return { dev: stats.dev, ino: stats.ino }
+}
+
+/**
+ * The current-schema tables an existing-only open must find before any write
+ * pragma runs. A file that merely claims user_version 6 is not accepted.
+ */
+const currentSchemaTables = [
+  'projects', 'tasks', 'bindings', 'revisions', 'archive_watermarks', 'events', 'resources',
+  'handoffs', 'receipts', 'rule_proposals', 'rule_revisions', 'active_rules', 'relations',
+  'embeddings', 'handoff_attempts', 'task_dispatches', 'dispatch_batches',
+] as const
+
+const currentResourceColumns = [
+  'parent', 'withdrawn_at', 'withdrawn_by', 'writer', 'source_session', 'source_evidence_id',
+  'possible_duplicate_of',
+] as const
+
+function assertCurrentSchemaTables(database: DatabaseSync): void {
+  const tables = new Set((database.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
+    .map(row => row.name))
+  const missing = currentSchemaTables.filter(table => !tables.has(table))
+  if (missing.length > 0) {
+    throw new Error(`Selected database is missing current schema tables: ${missing.join(', ')}`)
+  }
+  const columns = new Set((database.prepare('PRAGMA table_info(resources)').all() as { name: string }[])
+    .map(row => row.name))
+  const missingColumns = currentResourceColumns.filter(column => !columns.has(column))
+  if (missingColumns.length > 0) {
+    throw new Error(`Selected database resources table is missing current columns: ${missingColumns.join(', ')}`)
+  }
+}
+
+/**
+ * SQLite URI opening with mode=rw: an absent file fails instead of being
+ * created. Verified against the bundled node:sqlite on this platform.
+ */
+function existingDatabaseUri(file: string): string {
+  const url = pathToFileURL(file)
+  url.searchParams.set('mode', 'rw')
+  return url.href
+}
+
+export interface MemoryStoreOptions {
+  /**
+   * Internal existing-only entry used by the management MVP. It never calls
+   * mkdir and never creates or migrates a database.
+   */
+  existingCurrent?: {
+    databasePath: string
+    expectedIdentity?: StoreFileIdentity
+  }
+}
 
 function inside(root: string, path: string): boolean {
   const difference = relative(root, path)
@@ -165,12 +228,22 @@ function validateDispatchInput(value: unknown, index: number): DispatchInput {
   }
 }
 
+/**
+ * Open an existing current-schema store without ever creating or migrating a
+ * database. The schema, table and path-identity checks run on the same write
+ * connection before any write pragma, so a delete/replace race cannot turn
+ * into a fresh database or an upgrade.
+ */
 export class MemoryStore {
   readonly directory: string
   readonly database: DatabaseSync
 
-  constructor(directory = defaultDirectory()) {
+  constructor(directory = defaultDirectory(), options: MemoryStoreOptions = {}) {
     if (!isAbsolute(directory)) throw new Error('SESSIONRECALL_DATA_DIR must be absolute')
+    if (options.existingCurrent !== undefined) {
+      this.openExistingCurrentStore(directory, options.existingCurrent)
+      return
+    }
     mkdirSync(directory, { recursive: true, mode: 0o700 })
     this.directory = realpathSync.native(directory)
     this.database = new DatabaseSync(join(this.directory, 'memory.sqlite'))
@@ -211,6 +284,69 @@ export class MemoryStore {
         }
         throw new Error(`Unsupported SessionRecall database version: ${version}`)
       })
+      this.database.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL')
+    } catch (error) {
+      this.database.close()
+      throw error
+    }
+  }
+
+  static openExistingCurrent(databasePath: string, expectedIdentity?: StoreFileIdentity): MemoryStore {
+    if (!isAbsolute(databasePath)) throw new Error('Existing SessionRecall database path must be absolute')
+    if (basename(databasePath) !== 'memory.sqlite') {
+      throw new Error('Existing SessionRecall database path must point at memory.sqlite')
+    }
+    if (!existsSync(databasePath)) throw new Error('SessionRecall database does not exist')
+    return new MemoryStore(dirname(databasePath), {
+      existingCurrent: {
+        databasePath,
+        ...(expectedIdentity === undefined ? {} : { expectedIdentity }),
+      },
+    })
+  }
+
+  private openExistingCurrentStore(
+    directory: string,
+    options: { databasePath: string; expectedIdentity?: StoreFileIdentity },
+  ): void {
+    if (!existsSync(directory) || !statSync(directory).isDirectory()) {
+      throw new Error('SessionRecall store directory does not exist')
+    }
+    const directoryPath = realpathSync.native(directory)
+    const selectedPath = realpathSync.native(options.databasePath)
+    const file = join(directoryPath, 'memory.sqlite')
+    if (selectedPath !== file) {
+      throw new Error('Selected database path does not match the store directory')
+    }
+    if (!existsSync(file) || !statSync(file).isFile()) {
+      throw new Error('SessionRecall database does not exist')
+    }
+    const before = storeFileIdentity(file)
+    if (options.expectedIdentity !== undefined
+      && (before.dev !== options.expectedIdentity.dev || before.ino !== options.expectedIdentity.ino)) {
+      throw new Error('Selected database file was replaced since it was chosen; restart the management server')
+    }
+    this.directory = directoryPath
+    this.database = new DatabaseSync(existingDatabaseUri(file))
+    try {
+      // Nothing below may write before these checks pass. mode=rw above cannot
+      // have created the file, so an absent or swapped file fails here.
+      const version = (this.database.prepare('PRAGMA user_version').get() as { user_version: number }).user_version
+      if (version !== schemaVersion) {
+        throw new Error(
+          `Existing-only opening accepts only the current schema v${schemaVersion}; this database is v${version}`)
+      }
+      assertCurrentSchemaTables(this.database)
+      const main = (this.database.prepare('PRAGMA database_list').all() as { name: string; file: string | null }[])
+        .find(row => row.name === 'main')
+      if (main === undefined || main.file === null || realpathSync.native(main.file) !== file) {
+        throw new Error('Selected database path identity does not match the opened SQLite file')
+      }
+      const after = storeFileIdentity(file)
+      if (after.dev !== before.dev || after.ino !== before.ino) {
+        throw new Error('Selected database file was replaced while it was being opened')
+      }
+      this.database.exec('PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON')
       this.database.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL')
     } catch (error) {
       this.database.close()
@@ -723,8 +859,9 @@ export class MemoryStore {
 
   saveResource(
     binding: Binding, label: string, body: string,
-    options: { parent: string | null; sourceEvidenceId: string | null }, key: ReceiptKey,
+    options: { parent: string | null; sourceEvidenceId: string | null; writer?: string }, key: ReceiptKey,
   ): ResourceReceipt {
+    const writer = options.writer === undefined ? 'agent' : requiredText(options.writer, 'resource writer', 240)
     return this.write(() => {
       const previous = this.receipt<ResourceReceipt>(key)
       if (previous) return previous
@@ -738,7 +875,7 @@ export class MemoryStore {
         }
       }
       const saved = this.insertResource(binding.project, binding.task, label, body, {
-        parent: options.parent, writer: 'agent', sourceSession: binding.session,
+        parent: options.parent, writer, sourceSession: binding.session,
         sourceEvidenceId: options.sourceEvidenceId,
         possibleDuplicateOf: this.findDuplicate(binding.project, binding.task, body) ?? null,
       })

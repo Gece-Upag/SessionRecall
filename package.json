@@ -27,6 +27,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:codex": "node scripts/build-codex-plugin.mjs",
+    "management": "node dist/management/server.js",
+    "test:management": "npm run build && node --test test/management.test.mjs",
     "test": "npm run build && node --test --test-isolation=none"
   }
 }

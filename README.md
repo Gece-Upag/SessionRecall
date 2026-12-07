@@ -587,6 +587,28 @@ python -B scripts/memory-viewer.py --db E:\memory-resource\memory.sqlite
 - 已在 Python 3.12 上验收：v1–v5 库、GUI 选库/切库、无效路径、中文/表情、列表/正文分页、资源历史/作废、长外置结果完整分页、16,500,015 字节资源、运行中 WAL 可读，以及只读打开前后主库与 WAL 摘要不变。
 - 它是源码仓库附带程序，不随 Bundle 安装到 DSH profile。
 
+## 本地管理 MVP（回环 Web）
+
+源码仓库附带一个手动启动、零依赖的本地管理服务，用于在 Tk 之外浏览同一个数据库，并完成资源的创建、修订与软撤回：
+
+```powershell
+node .\dist\management\server.js --database 'E:\memory-resource\memory.sqlite'
+# 或
+npm run management -- --database 'E:\memory-resource\memory.sqlite'
+```
+
+- 启动后打印一行 JSON 和带 `#token=…` 的回环 URL。页面读取令牌后立即用 `history.replaceState` 清掉地址栏 hash，并只把令牌放进当前标签页的 `sessionStorage`（同标签页刷新可用，关闭标签页即清除）；令牌不会进入查询参数或 HTML，API 返回 401 时也会清除。
+- `--database` 必须显式给出已存在的绝对路径。缺失、文件不存在、文件名不是 `memory.sqlite`、schema 不在 v1–v6 或缺少对应表时进程直接失败；不会创建文件、不会迁移，也没有默认库回退。写入使用共享的 existing-current-only 入口（`MemoryStore.openExistingCurrent`）：以 SQLite URI `mode=rw` 打开现有文件（缺失即失败），在同一写连接上先检查 `user_version`、当前 schema 的表/列和路径身份，之后才设置 WAL；被替换或降级的文件会被拒绝。
+- 只绑定 `127.0.0.1`。每个请求都校验 `Host` 必须是本机同端口的 `127.0.0.1`/`localhost`；数据 API 要求启动令牌（常量时间比较）。GET 的 `Origin` 若存在必须是同一个回环源；POST 必须提供与本次 `Host` 完全一致的 `Origin`（同一主机名与端口），缺失或不一致都会被拒绝。
+- 请求体、URL 长度、分页大小、正文分页、差异计算与并发数都有硬上限；SQL 全部是参数化常量语句，不拼接用户输入；服务不调用 shell，页面只用 DOM 文本节点渲染，并带 CSP、`nosniff`、`no-referrer`、禁止 iframe。
+- 认证前的 HTML 外壳不包含真实的数据库路径、schema、项目或任务，只显示占位符；启动令牌通过 `/api/session` 认证成功后，顶部横幅才填入真实数据库路径、schema 版本、项目与任务。可浏览 scope 内项目/任务、资源列表与完整正文分页（含 writer/来源会话/父版本/后继/作废状态）、草稿完整历史与高亮字段差异、资源与归档证据检索、最新交接、关系（方向、端点、引用原文是否仍可核验）以及 global/project 规则与版本差异。
+- 资源写入只针对显式选中的现有 v6 库，且限定在任务范围：创建资源、基于父版本创建不可变修订（提交前显示父版本 ID 与 SHA-256；父版本变化、已有后继或已作废都会拒绝）、软撤回（只写 `withdrawn_at/withdrawn_by`）。写入全部经由现有 `MemoryStore.addResource/saveResource/withdrawResource`，writer 记录为当前 OS 用户名（与 CLI `resource-add` 一致），不再使用共享占位值。
+- v1–v5 库可以只读浏览；写入请求返回 409，且不会升级 schema。项目级资源（task 为空）仍可查看，但写入入口只提供任务级资源；项目级资源继续用 CLI `resource-add <project> -`。
+- 项目主稿（task 为空的 revision）没有单独的 Web 历史页；它的正文仍可通过证据检索或 Tk 查看器读取。管理服务的草稿历史与差异按任务范围展示。
+- 关系与规则审批没有 Web 路由。页面只显示 `relation-review`、`relation-approve`、`rule-show`、`rule-approve` 等现有 CLI 命令与摘要，审批必须复制到命令行执行。
+- 测试：`npm test` 已包含 `test/management.test.mjs`；也可单独运行 `npm run test:management`。覆盖 scoping、完整正文分页、资源生命周期与冲突、无效路径、existing-only 入口在缺失/旧 schema 下不创建不迁移、运行中被替换为旧库后的写入拒绝、v1–v5 只读、回环 Host/Origin（含 POST Origin 与 Host 精确匹配）、启动令牌、请求上限、认证前外壳不含数据库元数据以及缺失的 Web 审批路由。
+- Tk 查看器（`scripts/memory-viewer.py`）与 Agent 工具不受影响，仍与 Web 管理共用同一个数据库文件。
+
 ## 常见排错
 
 | 现象 | 处理 |
@@ -602,20 +624,23 @@ python -B scripts/memory-viewer.py --db E:\memory-resource\memory.sqlite
 | 版本冲突 | 先 `recall_resume` 读取当前版本，合并后再以新版本保存 |
 | 资源 L0/L1 报错 | L0/L1 只适用于资源，且不能与 `offset`/`view` 组合 |
 | 备份导入失败 | 目标存储必须为空；JSONL 的行数或摘要校验不通过时不要手工改行 |
+| 管理服务启动即退出，提示 database does not exist / must point at memory.sqlite | 传现有数据库文件的绝对路径；管理服务不会创建或迁移数据库 |
+| 管理页面提示缺少启动令牌，或 API 返回 401/403 | 使用服务启动时打印的带 `#token=…` 的 URL；Host/Origin 必须是同一个回环端口，跨站页面会被拒绝 |
 
 需要给 Agent 与操作者不同的权限时，在目标 profile 内把 Agent 的文件和终端权限限制到工作区。如果让 Agent 与操作者共用同一个 OS 用户并拥有任意执行权限，规则数据库也处于该权限范围内。
 
 ## 测试
 
 ```powershell
-npm test                       # 构建并运行 Node 测试（包含 Codex 插件回归）
+npm test                       # 构建并运行 Node 测试（包含 Codex 插件与本地管理回归）
+npm run test:management        # 只跑本地管理 MVP 的隔离验收测试
 node --test test/codex-plugin.test.mjs  # 只跑 Codex 插件回归；会先构建到临时目录
 ./scripts/test-host.ps1        # 隔离 Headless 三会话接续
 ./scripts/test-host.ps1 -Spill # 验证外置工具结果的分页与重组
 ./scripts/test-desktop.ps1     # 隔离 Desktop 三会话接续
 ```
 
-`npm test` 覆盖接续、任务隔离、资源分层/清单/版本/作废/审计、检索排序与来源过滤、教程模板与显式检索、v1 升级、旧 JSONL 导入、原文分页、失败水位、规则审批和备份恢复。宿主脚本使用离线脚本响应，真实模型和桌面 profile 的权限验收需要单独进行。
+`npm test` 覆盖接续、任务隔离、资源分层/清单/版本/作废/审计、检索排序与来源过滤、教程模板与显式检索、v1 升级、旧 JSONL 导入、原文分页、失败水位、规则审批和备份恢复。`test/management.test.mjs` 另外覆盖管理服务的 scope 隔离、完整正文分页、资源生命周期/冲突、无效路径、v1–v5 只读、回环鉴权与缺失的 Web 审批路由。宿主脚本使用离线脚本响应，真实模型和桌面 profile 的权限验收需要单独进行。
 
 `test/codex-plugin.test.mjs` 用独立临时 `SESSIONRECALL_DATA_DIR` 与 `CODEX_HOME` 驱动真实 stdio 入口，覆盖首绑→保存→交接→新进程恢复→检索/翻页→继续、跨项目与跨任务隔离、旧 revision/重复请求、教程普通与显式模式、共享库中已有 DSH 证据的检索/回读/引用边界，以及可移动构建与 bootstrap 的版本/`local` 回退。它不会读取或写入个人 DSH/Codex 数据。需要额外验证真实 Codex CLI 的本地安装与 MCP 发现时，把 `SESSIONRECALL_CODEX_BIN` 设为 `codex` 可执行文件的绝对路径（不是 `.cmd` 包装脚本），再运行 `node --test test/codex-plugin.test.mjs`；该用例只使用隔离 `CODEX_HOME` 与本地 marketplace，不调用模型、不访问网络。
 
