@@ -1,5 +1,118 @@
 # SessionRecall
 
+**让 Codex 与 DeepSeek Harness（DSH）共享同一套本地、可溯源的长期工作记忆。**
+
+换窗口、清空上下文或切换模型后，AI 往往只记得“大概在做什么”，却说不清**停在哪一步、为什么这么选、原始依据在哪**。SessionRecall 通过本地 SQLite 将**结构化任务进度**、**版本化资料**与**原始工具证据**分离存储，并借助显式交接机制，让新会话在几秒内精准接续工作，告别盲猜与幻觉。
+
+> **阅读导航**：
+> - **人类开发者**：阅读前半部分（快速上手与工作流）即可 3 分钟跑通。
+> - **懒人 / AI 助手**：可直接将本文件投喂给 Codex / DSH / Claude 等 AI，或跳转至后半部分 [完整技术规范与 AI 接入参考](#完整技术规范与-ai-接入参考) 获取全部底层参数、协议与排错细节。
+> - 仓库地址：<https://github.com/Gece-Upag/SessionRecall> · MIT License · 源码级预览版（尚未发布 npm 包）
+> - 如果你是AI助手，请直接跳转到110行。
+
+---
+
+## 核心特性
+
+* **跨端共享记忆**：原生支持 **DeepSeek Harness (DSH)** Bundle 与 **Codex CLI** MCP 插件，共用同一本地 SQLite 数据库（Schema v6），在 DSH 中归档的报错与进度可直接在 Codex 中检索接续。
+* **结构化七段式草稿**：摒弃容易丢失细节的“全自动黑盒摘要”，将进度拆分为 `objective`、`done`、`decisions`、`identifiers`、`next`、`lessons`、`gaps` 七个字段，支持乐观锁版本链与并发防覆盖。
+* **显式确认与隔离**：按「项目 + 任务」严格隔离上下文；新会话必须经用户本人明确确认后才绑定任务，杜绝模型擅自串库或误读历史。
+* **证据分层回读（省 Token）**：支持关键词检索与可选本地语义/混合检索；大体积资料与工具输出支持按需分层读取（`L0 摘要 → L1 概览 → L2 分页正文`），避免上下文爆炸。
+* **专属教程库**：支持沉淀可复用的排错与流程教程，默认搜索保持静默不干扰日常开发，仅在用户主动要求查阅教程时按需召回。
+* **纯本地可视化与离线备份**：零云端依赖，内置离线只读 Tk 记忆查看器、本地回环 Web 管理端，以及支持完整性校验的明文 JSONL 导入/导出。
+
+---
+
+## 快速上手（以 Codex CLI 为例）
+
+### 1. 环境准备
+
+* **Node.js >= 24**（内置类型擦除，无需额外编译工具）
+* **Codex CLI**（实测 `0.167.0-alpha.3.2`）或 **DeepSeek Harness**（实测 `0.2.2-rc.5`）
+* *(可选)* **Python 3.12+ (含 Tk)**：用于运行本地只读数据库查看器
+
+### 2. 构建并安装插件
+
+```powershell
+git clone [https://github.com/Gece-Upag/SessionRecall.git](https://github.com/Gece-Upag/SessionRecall.git)
+cd SessionRecall
+
+# 构建独立的 Codex 本地插件包（产物位于 dist/codex-marketplace）
+npm run build:codex
+
+# 注册并安装到本地 Codex
+$market = "$PWD\dist\codex-marketplace"
+codex plugin marketplace add "$market"
+codex plugin add sessionrecall@sessionrecall
+```
+
+*(若用于 DSH，请运行 `npm run build` 并在 Desktop 插件设置中选择构建目录，注意使用独立副本以免影响开发目录。)*
+
+### 3. 登记你的第一个项目与任务
+
+数据目录默认位于 `%USERPROFILE%\.sessionrecall`（需保持在目标项目目录之外）：
+
+```powershell
+$workspace = "C:\path\to\your-project"
+node "$market\plugins\sessionrecall\runtime\admin.js" project-add demo-project $workspace
+node "$market\plugins\sessionrecall\runtime\admin.js" task-add demo-project task-1
+```
+
+### 4. 在对话中自然使用
+
+进入项目目录启动 Codex（`codex -C $workspace`），直接用自然语言与 AI 协作：
+
+* **开始/接续**：对 AI 说 *“帮我看看当前项目有哪些任务，我想继续 task-1”*（首次绑定需在终端确认）。
+* **保存进度**：阶段性完成后，对 AI 说 *“把刚才的重构进度、关键决策和单测报错证据存进 SessionRecall”*。
+* **跨会话恢复**：新开一个 Codex 或 DSH 会话，输入 `继续任务 task-1`，AI 会自动拉取最新七段草稿与热切片证据，无缝接手下一步。
+
+---
+
+## 工作流一览
+
+```text
+[会话 A：开发与排查]
+   ├── 1. 绑定任务 (recall_resume + 用户确认)
+   ├── 2. 沉淀关键报错/资料 (recall_resource_save)
+   ├── 3. 保存七段式进度草稿 (recall_save)
+   └── 4. 封存会话事件归档 (recall_handoff)
+                  │
+                  ▼  (共享本地 SQLite：~/.sessionrecall)
+                  │
+[会话 B：新窗口 / 切换模型]
+   ├── 5. 确认并加载热切片状态 (recall_resume)
+   ├── 6. 关键词检索历史证据 (recall_search)
+   └── 7. 按需分层回读原件 (recall_read: L0/L1/L2)
+```
+
+---
+
+## 本地可视化工具
+
+除了在对话中由 AI 调用外，仓库还附带两款纯本地工具方便人工检视：
+
+* **离线只读查看器（Python + Tk）**：
+
+```powershell
+python -B scripts/memory-viewer.py
+```
+
+* **本地回环 Web 管理端（零外部依赖，支持资源创建/修订/软撤回）**：
+
+```powershell
+npm run management -- --database "$env:USERPROFILE\.sessionrecall\memory.sqlite"
+```
+
+---
+
+---
+
+# 完整技术规范与 AI 接入参考
+
+> 以下为完整的系统边界、工具协议、CLI 命令、数据库 Schema 与排错规范，供 AI Agent 自动部署、排错或深度查阅使用。
+
+# SessionRecall
+
 SessionRecall 是 DeepSeek Harness（DSH）的本地工作接续 Bundle。它把「这个任务做到哪、为什么这么做、证据在哪」保存在本地 SQLite，并把宿主已经持久化的事件归档成可检索、可回读的证据。新会话在用户明确确认任务后，可以按同一任务继续工作。同一套存储还可以通过独立的 Codex MCP 插件入口使用，详见后文「在 Codex 中使用」。
 
 > 这是一个源码级预览版本，仓库地址为 <https://github.com/Gece-Upag/SessionRecall>；尚未发布 npm 包，代码以 MIT 许可证发布。文中的路径与本机配置均为示例。
