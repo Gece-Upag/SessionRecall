@@ -1,6 +1,12 @@
-param([string]$DesktopExe = 'D:\DeepseekHarness\DeepSeek Harness.exe')
+param(
+  [string]$DesktopExe = $(if ($env:DSH_DESKTOP_EXE) { $env:DSH_DESKTOP_EXE } else { '' })
+)
 
 $ErrorActionPreference = 'Stop'
+
+if (-not $DesktopExe) {
+  throw 'Pass -DesktopExe <absolute path to DeepSeek Harness.exe> or set DSH_DESKTOP_EXE.'
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $exe = (Resolve-Path -LiteralPath $DesktopExe).Path
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('sessionrecall-desktop-' + [guid]::NewGuid().ToString('N'))

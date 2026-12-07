@@ -110,10 +110,10 @@ npm run build:codex
 Codex 侧只从受信 host 的进程 cwd 定位项目，没有“注册项目”工具。先在项目之外准备数据目录，再用插件自带的共享 admin 入口登记：
 
 ```powershell
-$market = 'D:\tools\sessionrecall-marketplace'   # 复制后的构建目录
-$workspace = 'D:\work\demo-project'              # 必须是绝对路径
+$market = 'C:\path\to\sessionrecall-marketplace'   # 复制后的构建目录
+$workspace = 'C:\path\to\demo-project'              # 必须是绝对路径
 # 可选；默认 %USERPROFILE%\.sessionrecall。Codex 进程与管理命令必须使用同一个绝对目录。
-$env:SESSIONRECALL_DATA_DIR = 'D:\memory-resource\sessionrecall'
+$env:SESSIONRECALL_DATA_DIR = 'C:\path\to\sessionrecall-data'
 
 node "$market\plugins\sessionrecall\runtime\admin.js" project-add demo-project $workspace
 node "$market\plugins\sessionrecall\runtime\admin.js" task-add demo-project task-1
@@ -169,7 +169,7 @@ codex plugin list --marketplace sessionrecall
 在一个独立示例工作区登记项目与任务（示例路径为泛用样例，不代表真实位置）：
 
 ```powershell
-$workspace = 'E:\work\demo-project'
+$workspace = 'C:\path\to\demo-project'
 node .\dist\admin.js project-add demo-project $workspace
 node .\dist\admin.js task-add demo-project task-1
 ```
@@ -405,7 +405,7 @@ node .\dist\admin.js legacy-resource-apply .\batch.json
   "projectId": "demo-project",
   "taskId": "task-1",
   "sources": [{
-    "path": "C:\\exports\\session.md",
+    "path": "C:\\path\\to\\session.md",
     "label": "旧会话 A",
     "session": "optional-session-id",
     "segments": [
@@ -519,7 +519,7 @@ node .\dist\admin.js resource-withdraw demo-project - 'resource:<uuid>'
 - 默认：`%USERPROFILE%\.sessionrecall`（非 Windows 为 `~/.sessionrecall`）。
 - 覆盖：`SESSIONRECALL_DATA_DIR`，必须是**绝对路径**，并让启动 DSH 的进程和管理命令使用同一个值。
 - 移动或迁移数据库前，先停止所有会访问它的 DSH 进程和查看器。优先用受控位置的 JSONL 导出，再导入到新的空数据目录；也可以停止后复制整个数据目录，或对 SQLite 做一致快照。SQLite 是二进制文件，运行中的 `-wal`/`-shm` 属于活动状态，不要只手工搬主文件。
-- Windows 上可以把数据目录放到其他磁盘（示例：`E:\memory-resource`），移动完成后同步修改环境变量。
+- Windows 上可以把数据目录放到其他磁盘（示例：`C:\path\to\sessionrecall-data`），移动完成后同步修改环境变量。
 - `SESSIONRECALL_HOST_STORE_ID` 用于给不同的 DSH 日志存储指定稳定名称，默认根据 `DSH_HOME` 计算。
 - `SESSIONRECALL_SPILL_ROOT` 指定 DSH `spill-local` 的外置根目录，用于归档被宿主外置的超长工具结果。
 
@@ -542,7 +542,7 @@ SessionRecall 不直接遍历所有会话日志。它只处理：
 **导出（当前库）：**
 
 ```powershell
-$backup = 'E:\memory-resource\sessionrecall-backup.jsonl'   # 仓库外的受控目录
+$backup = 'C:\path\to\backups\sessionrecall-backup.jsonl'   # 仓库外的受控目录
 node .\dist\admin.js export $backup
 ```
 
@@ -550,8 +550,8 @@ node .\dist\admin.js export $backup
 
 ```powershell
 # 只对当前 PowerShell 及其子进程生效；换成恢复目录的绝对路径
-$env:SESSIONRECALL_DATA_DIR = 'E:\memory-resource\sessionrecall-restored'
-$backup = 'E:\memory-resource\sessionrecall-backup.jsonl'
+$env:SESSIONRECALL_DATA_DIR = 'C:\path\to\sessionrecall-restored'
+$backup = 'C:\path\to\backups\sessionrecall-backup.jsonl'
 node .\dist\admin.js import $backup
 ```
 
@@ -577,7 +577,7 @@ node .\dist\admin.js import $backup
 
 ```powershell
 python -B scripts/memory-viewer.py
-python -B scripts/memory-viewer.py --db E:\memory-resource\memory.sqlite
+python -B scripts/memory-viewer.py --db C:\path\to\sessionrecall-data\memory.sqlite
 ```
 
 - 需要 Python 3.12+ 和 Tk（已在 Python 3.12 上验证）。
@@ -592,9 +592,9 @@ python -B scripts/memory-viewer.py --db E:\memory-resource\memory.sqlite
 源码仓库附带一个手动启动、零依赖的本地管理服务，用于在 Tk 之外浏览同一个数据库，并完成资源的创建、修订与软撤回：
 
 ```powershell
-node .\dist\management\server.js --database 'E:\memory-resource\memory.sqlite'
+node .\dist\management\server.js --database 'C:\path\to\sessionrecall-data\memory.sqlite'
 # 或
-npm run management -- --database 'E:\memory-resource\memory.sqlite'
+npm run management -- --database 'C:\path\to\sessionrecall-data\memory.sqlite'
 ```
 
 - 启动后打印一行 JSON 和带 `#token=…` 的回环 URL。页面读取令牌后立即用 `history.replaceState` 清掉地址栏 hash，并只把令牌放进当前标签页的 `sessionStorage`（同标签页刷新可用，关闭标签页即清除）；令牌不会进入查询参数或 HTML，API 返回 401 时也会清除。
@@ -637,7 +637,7 @@ npm run test:management        # 只跑本地管理 MVP 的隔离验收测试
 node --test test/codex-plugin.test.mjs  # 只跑 Codex 插件回归；会先构建到临时目录
 ./scripts/test-host.ps1        # 隔离 Headless 三会话接续
 ./scripts/test-host.ps1 -Spill # 验证外置工具结果的分页与重组
-./scripts/test-desktop.ps1     # 隔离 Desktop 三会话接续
+./scripts/test-desktop.ps1 -DesktopExe 'C:\path\to\DeepSeek Harness.exe'   # 隔离 Desktop 三会话接续
 ```
 
 `npm test` 覆盖接续、任务隔离、资源分层/清单/版本/作废/审计、检索排序与来源过滤、教程模板与显式检索、v1 升级、旧 JSONL 导入、原文分页、失败水位、规则审批和备份恢复。`test/management.test.mjs` 另外覆盖管理服务的 scope 隔离、完整正文分页、资源生命周期/冲突、无效路径、v1–v5 只读、回环鉴权与缺失的 Web 审批路由。宿主脚本使用离线脚本响应，真实模型和桌面 profile 的权限验收需要单独进行。
